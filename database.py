@@ -1,5 +1,6 @@
 import sqlite3
 import calendar
+import datetime as _datetime_modulo
 import itertools
 import re
 from contextlib import contextmanager
@@ -1445,8 +1446,13 @@ def migrar_emisor_fiscal_arca_config(cur):
     return resultado
 
 
-def crear_base(conexion=None):
+def crear_base(conexion=None, *, modo_migracion=False, fecha_referencia=None):
     """Inicializa el esquema dentro de una unica transaccion.
+
+    ``modo_migracion=True`` (explicito, exige ``fecha_referencia``) omite el
+    recalculo comercial de servicios y no consulta la fecha del sistema; ver
+    _adaptar_columnas_nuevas_servicios. Sin el, el comportamiento historico no
+    cambia y ``fecha_referencia`` se rechaza.
 
     Sin ``conexion``: abre con conectar(), ejecuta BEGIN IMMEDIATE, confirma con un
     unico commit, revierte ante cualquier fallo y cierra siempre la conexion.
@@ -1458,6 +1464,18 @@ def crear_base(conexion=None):
     transaccion abierta, no que se haya adquirido la reserva de escritura: el
     llamador debe haber ejecutado BEGIN IMMEDIATE antes de invocar esta funcion.
     """
+    if not isinstance(modo_migracion, bool):
+        raise TypeError("modo_migracion debe ser bool.")
+    if modo_migracion:
+        if fecha_referencia is None:
+            raise ValueError("modo_migracion=True exige fecha_referencia explicita.")
+        fecha_referencia = _validar_fecha_referencia_migracion(fecha_referencia)
+        argumentos = {"modo_migracion": True, "fecha_referencia": fecha_referencia}
+    else:
+        if fecha_referencia is not None:
+            raise ValueError("fecha_referencia solo es valida con modo_migracion=True.")
+        argumentos = {}
+
     if conexion is not None:
         if not isinstance(conexion, sqlite3.Connection):
             raise TypeError("La conexion externa debe ser una sqlite3.Connection.")
@@ -1465,7 +1483,7 @@ def crear_base(conexion=None):
             raise ValueError("La conexion externa no puede usar autocommit=True.")
         if not conexion.in_transaction:
             raise ValueError("La conexion externa debe tener una transaccion activa.")
-        _inicializar_base(conexion.cursor())
+        _inicializar_base(conexion.cursor(), **argumentos)
         if not conexion.in_transaction:
             raise RuntimeError(
                 "La transaccion externa finalizo durante la inicializacion; "
@@ -1478,7 +1496,7 @@ def crear_base(conexion=None):
     try:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        _inicializar_base(cur)
+        _inicializar_base(cur, **argumentos)
         conn.commit()
     except BaseException as error:
         error_original = error
@@ -1496,7 +1514,44 @@ def crear_base(conexion=None):
             error_original.add_note(f"No se pudo cerrar la conexion: {error_cierre!r}")
 
 
-def _inicializar_base(cur):
+def _adaptar_columnas_nuevas_servicios(cur, columnas_nuevas, fecha_referencia):
+    """Modalidad de migracion: unica escritura comercial permitida.
+
+    Solo inicializa fecha_inicio/fecha_fin cuando AMBAS columnas acaban de ser
+    creadas por este ALTER (todas las filas quedan NULL): inicio = fecha de
+    referencia, fin = referencia + 1 mes. renovable y estado_periodo nuevos los
+    cubre el DEFAULT del ALTER (1 y 'Activo'); no se recalculan. Las columnas
+    preexistentes no se tocan. Si solo una de las fechas es nueva, la decision
+    comercial es ambigua y se aborta sin escribir.
+    """
+    nuevas = {"fecha_inicio", "fecha_fin"} & set(columnas_nuevas)
+    if not nuevas:
+        return
+    if len(nuevas) != 2:
+        raise RuntimeError(
+            "Esquema historico ambiguo: solo una de fecha_inicio/fecha_fin es nueva; "
+            "requiere decision comercial."
+        )
+    cur.execute(
+        "UPDATE servicios SET fecha_inicio=?, fecha_fin=?",
+        (fecha_referencia.isoformat(), sumar_un_mes(fecha_referencia).isoformat()),
+    )
+
+
+def _validar_fecha_referencia_migracion(fecha):
+    if isinstance(fecha, datetime):
+        raise TypeError("fecha_referencia debe ser date o 'AAAA-MM-DD', no datetime.")
+    if isinstance(fecha, _datetime_modulo.date):
+        return fecha
+    if isinstance(fecha, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", fecha):
+        try:
+            return datetime.strptime(fecha, "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    raise ValueError("fecha_referencia invalida; se esperaba date o 'AAAA-MM-DD'.")
+
+
+def _inicializar_base(cur, *, modo_migracion=False, fecha_referencia=None):
     # ==========================
     # TABLA CLIENTES
     # ==========================
@@ -1600,6 +1655,10 @@ def _inicializar_base(cur):
         "estado_periodo": "TEXT DEFAULT 'Activo'"
     }
 
+    columnas_servicios_nuevas = {
+        columna for columna in columnas_servicios
+        if columna not in {fila[1] for fila in cur.execute("PRAGMA table_info(servicios)")}
+    }
     for columna, definicion in columnas_servicios.items():
         agregar_columna_si_falta(cur, "servicios", columna, definicion)
 
@@ -1785,27 +1844,30 @@ def _inicializar_base(cur):
     """)
     cur.execute("INSERT INTO arca_config(modo_trabajo) SELECT 'Manual' WHERE NOT EXISTS(SELECT 1 FROM arca_config)")
 
-    hoy = date.today()
-    cur.execute("SELECT id, fecha_inicio, fecha_fin, renovable FROM servicios")
-    for servicio_id, inicio_guardado, fin_guardado, renovable in cur.fetchall():
-        try:
-            inicio = datetime.strptime(inicio_guardado, "%Y-%m-%d").date()
-        except (TypeError, ValueError):
-            inicio = hoy
-        try:
-            fin = datetime.strptime(fin_guardado, "%Y-%m-%d").date()
-        except (TypeError, ValueError):
-            fin = sumar_un_mes(inicio)
-        es_renovable = 1 if renovable is None else int(bool(renovable))
-        if fin < hoy:
-            estado = "Vencido" if es_renovable else "Finalizado"
-        else:
-            estado = "Activo"
-        cur.execute("""
-            UPDATE servicios
-            SET fecha_inicio=?, fecha_fin=?, renovable=?, estado_periodo=?
-            WHERE id=?
-        """, (inicio.isoformat(), fin.isoformat(), es_renovable, estado, servicio_id))
+    if modo_migracion:
+        _adaptar_columnas_nuevas_servicios(cur, columnas_servicios_nuevas, fecha_referencia)
+    else:
+        hoy = date.today()
+        cur.execute("SELECT id, fecha_inicio, fecha_fin, renovable FROM servicios")
+        for servicio_id, inicio_guardado, fin_guardado, renovable in cur.fetchall():
+            try:
+                inicio = datetime.strptime(inicio_guardado, "%Y-%m-%d").date()
+            except (TypeError, ValueError):
+                inicio = hoy
+            try:
+                fin = datetime.strptime(fin_guardado, "%Y-%m-%d").date()
+            except (TypeError, ValueError):
+                fin = sumar_un_mes(inicio)
+            es_renovable = 1 if renovable is None else int(bool(renovable))
+            if fin < hoy:
+                estado = "Vencido" if es_renovable else "Finalizado"
+            else:
+                estado = "Activo"
+            cur.execute("""
+                UPDATE servicios
+                SET fecha_inicio=?, fecha_fin=?, renovable=?, estado_periodo=?
+                WHERE id=?
+            """, (inicio.isoformat(), fin.isoformat(), es_renovable, estado, servicio_id))
 
     # ==========================
     # HISTORIAL DE RENOVACIONES
