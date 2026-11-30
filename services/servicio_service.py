@@ -1,6 +1,8 @@
 import calendar
+import logging
 import re
 import sqlite3
+import threading
 from datetime import date, datetime, timedelta
 
 from database import conectar
@@ -8,6 +10,84 @@ from database import conectar
 
 class ConfirmacionIncierta(RuntimeError):
     """El commit fallo: no se puede afirmar si los cambios quedaron o no persistidos."""
+
+
+class SenalRecalculo:
+    """Senal fuera de banda de la ultima operacion de recalcular_estados() en el hilo actual.
+
+    No referencia conexiones ni excepciones (solo booleanos y un texto), por lo que no retiene recursos.
+    * confirmacion_desconocida: el commit se inicio y no termino con exito (o no se sabe).
+    * rollback: None (no se intento), "confirmado" (la llamada termino sin error) o "no_verificado".
+    * recursos_sin_liberar: la conexion no pudo verificarse como cerrada tras la limpieza acotada.
+    """
+
+    __slots__ = ("confirmacion_desconocida", "rollback", "recursos_sin_liberar")
+
+    def __init__(self):
+        self.confirmacion_desconocida = False
+        self.rollback = None
+        self.recursos_sin_liberar = False
+
+
+_local = threading.local()
+_INTENTOS_LIBERACION = 2
+
+
+def descartar_senal_recalculo():
+    """Elimina cualquier senal residual del hilo actual (el llamador lo hace antes de recalcular)."""
+    _local.senal = None
+
+
+def consumir_senal_recalculo():
+    """Devuelve y elimina la senal del hilo actual (None si no hay)."""
+    senal = getattr(_local, "senal", None)
+    _local.senal = None
+    return senal
+
+
+def _conexion_cerrada(conn):
+    """True solo con evidencia: una conexion cerrada rechaza el acceso con ProgrammingError."""
+    try:
+        conn.in_transaction
+    except sqlite3.ProgrammingError:
+        return True
+    except Exception:
+        return None
+    return False
+
+
+def _liberar_conexion(conn, senal, revertir):
+    """Limpieza acotada (maximo _INTENTOS_LIBERACION rondas). Nunca repite un commit.
+
+    ``revertir`` solo es True cuando el commit jamas se intento; en las fases de commit y
+    posterior solo se cierra: un rollback ahi no demostraria nada sobre el commit.
+    Una interrupcion ocurrida durante la limpieza se completa y se propaga al final.
+    """
+    registro = logging.getLogger(__name__)
+    interrupcion = None
+    cerrada = None
+    for _ in range(_INTENTOS_LIBERACION):
+        if revertir and senal.rollback != "confirmado":
+            senal.rollback = "no_verificado"
+            try:
+                conn.rollback()
+                senal.rollback = "confirmado"
+            except Exception as error:
+                registro.warning("Rollback no verificado al recalcular estados: %s", type(error).__name__)
+            except BaseException as interrumpido:
+                interrupcion = interrupcion or interrumpido
+        try:
+            conn.close()
+        except Exception as error:
+            registro.warning("Fallo al cerrar la conexion tras recalcular estados: %s", type(error).__name__)
+        except BaseException as interrumpido:
+            interrupcion = interrupcion or interrumpido
+        cerrada = _conexion_cerrada(conn)
+        if cerrada is True or interrupcion is not None:
+            break
+    senal.recursos_sin_liberar = cerrada is not True
+    if interrupcion is not None:
+        raise interrupcion
 
 
 # Unica definicion de la regla comercial de estado_periodo; requiere dos parametros (fecha ISO).
@@ -92,23 +172,35 @@ class ServicioService:
             finally:
                 cursor.close()
 
+        # Fases: previa al commit (rollback y limpieza; se propaga el error original), commit
+        # (confirmacion desconocida: solo se cierra) y posterior (el commit ya se conoce).
+        # La senal fuera de banda (hilo actual) comunica al llamador la incertidumbre, el estado del
+        # rollback y los recursos sin liberar sin depender de mutar excepciones.
+        senal = SenalRecalculo()
+        _local.senal = senal
         conn = conectar()
+        cursor = None
+        fase = "previa"
         try:
-            try:
-                cursor = conn.execute(sql, parametros)
-                modificadas = cursor.rowcount
-            except BaseException:
-                conn.rollback()
-                raise
+            cursor = conn.execute(sql, parametros)
+            modificadas = cursor.rowcount
+            fase = "commit"
+            senal.confirmacion_desconocida = True
             try:
                 conn.commit()
-            except sqlite3.Error as error:
+            except Exception as error:
                 raise ConfirmacionIncierta(
                     "El commit fallo; no se puede asegurar si el recalculo quedo persistido."
                 ) from error
+            senal.confirmacion_desconocida = False
+            fase = "posterior"
             return modificadas
         finally:
-            conn.close()
+            cursor = None  # no retener la conexion mediante trazas de excepciones
+            try:
+                _liberar_conexion(conn, senal, revertir=(fase == "previa"))
+            finally:
+                conn = None
 
     @staticmethod
     def listar(cliente_id):
