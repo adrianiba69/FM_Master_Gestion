@@ -1,7 +1,21 @@
 import calendar
+import re
+import sqlite3
 from datetime import date, datetime, timedelta
 
 from database import conectar
+
+
+class ConfirmacionIncierta(RuntimeError):
+    """El commit fallo: no se puede afirmar si los cambios quedaron o no persistidos."""
+
+
+# Unica definicion de la regla comercial de estado_periodo; requiere dos parametros (fecha ISO).
+_ESTADO_PERIODO_SQL = """CASE
+                WHEN fecha_fin < ? AND COALESCE(renovable, 1)=1 THEN 'Vencido'
+                WHEN fecha_fin < ? AND COALESCE(renovable, 1)=0 THEN 'Finalizado'
+                ELSE 'Activo'
+            END"""
 
 
 class ServicioService:
@@ -22,16 +36,79 @@ class ServicioService:
             referencia = datetime.strptime(referencia, "%Y-%m-%d").date()
         conn = conectar()
         cur = conn.cursor()
-        cur.execute("""
-            UPDATE servicios
-            SET estado_periodo = CASE
-                WHEN fecha_fin < ? AND COALESCE(renovable, 1)=1 THEN 'Vencido'
-                WHEN fecha_fin < ? AND COALESCE(renovable, 1)=0 THEN 'Finalizado'
-                ELSE 'Activo'
-            END
-        """, (referencia.isoformat(), referencia.isoformat()))
+        cur.execute(
+            "UPDATE servicios SET estado_periodo = " + _ESTADO_PERIODO_SQL,
+            (referencia.isoformat(), referencia.isoformat()),
+        )
         conn.commit()
         conn.close()
+
+    @staticmethod
+    def _validar_fecha_referencia(fecha):
+        """Acepta date, datetime (se usa su fecha) o texto estricto AAAA-MM-DD; nada mas."""
+        if isinstance(fecha, datetime):
+            return fecha.date()
+        if isinstance(fecha, date):
+            return fecha
+        if isinstance(fecha, str):
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", fecha):
+                raise ValueError(f"Fecha de referencia invalida (se esperaba AAAA-MM-DD): {fecha!r}")
+            try:
+                return datetime.strptime(fecha, "%Y-%m-%d").date()
+            except ValueError as error:
+                raise ValueError(f"Fecha de referencia invalida: {fecha!r}") from error
+        raise TypeError(f"Fecha de referencia invalida (tipo {type(fecha).__name__}).")
+
+    @staticmethod
+    def recalcular_estados(fecha, conexion=None):
+        """Recalcula estado_periodo con una fecha explicita y devuelve las filas modificadas.
+
+        Aplica la misma regla que actualizar_estados_periodo pero solo escribe las filas cuyo
+        estado calculado difiere del persistido (NULL incluido). No usa la fecha del sistema.
+
+        * conexion=None: abre una conexion propia, confirma al terminar y la cierra. Ante un
+          error previo al commit hace rollback y lo propaga; si el commit falla lanza
+          ConfirmacionIncierta sin afirmar que se revirtio.
+        * conexion=<sqlite3.Connection> con transaccion activa: usa esa conexion, no confirma,
+          no revierte, no cierra ni cambia su configuracion. El llamador decide el commit o el
+          rollback; el valor devuelto cuenta cambios pendientes, no confirmados.
+        Solo se admiten sqlite3.Connection autenticas; ConexionRestringida no esta soportada.
+        """
+        referencia = ServicioService._validar_fecha_referencia(fecha).isoformat()
+        sql = (
+            "UPDATE servicios SET estado_periodo = " + _ESTADO_PERIODO_SQL
+            + " WHERE estado_periodo IS NOT (" + _ESTADO_PERIODO_SQL + ")"
+        )
+        parametros = (referencia,) * 4
+
+        if conexion is not None:
+            if not isinstance(conexion, sqlite3.Connection):
+                raise TypeError("conexion debe ser una sqlite3.Connection.")
+            if not conexion.in_transaction:
+                raise RuntimeError("La conexion externa debe tener una transaccion activa.")
+            cursor = conexion.execute(sql, parametros)
+            try:
+                return cursor.rowcount
+            finally:
+                cursor.close()
+
+        conn = conectar()
+        try:
+            try:
+                cursor = conn.execute(sql, parametros)
+                modificadas = cursor.rowcount
+            except BaseException:
+                conn.rollback()
+                raise
+            try:
+                conn.commit()
+            except sqlite3.Error as error:
+                raise ConfirmacionIncierta(
+                    "El commit fallo; no se puede asegurar si el recalculo quedo persistido."
+                ) from error
+            return modificadas
+        finally:
+            conn.close()
 
     @staticmethod
     def listar(cliente_id):
