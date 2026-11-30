@@ -15,6 +15,7 @@ from runtime_paths import (
     inspeccionar_archivo_base,
     preparar_directorios,
 )
+from services.actualizacion_estados_servicios import ActualizadorEstadosServicios, EstadoActualizacion
 from services.backup_service import BackupService
 from services.notificacion_service import NotificacionService
 from services.intento_emision_arca_service import IntentoEmisionArcaService
@@ -40,6 +41,82 @@ from views.resumenes import ResumenesFrame
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
 
+# Bandera interna (sin control para el usuario). Deshabilitada: ni actualizacion inicial,
+# ni temporizador, ni escrituras adicionales. Se habilitara en 7B.3C.
+ACTUALIZACION_ESTADOS_HABILITADA = False
+INTERVALO_ACTUALIZACION_ESTADOS_MS = 60_000
+CONTEXTO_ACTUALIZACION_ESTADOS = "principal"  # identificador logico; no selecciona base de datos
+
+_ESTADOS_QUE_DETIENEN_EL_TEMPORIZADOR = frozenset({
+    EstadoActualizacion.INCIERTA,
+    EstadoActualizacion.BLOQUEADA_INCIERTA,
+    EstadoActualizacion.BLOQUEADA_RECURSOS,
+})
+
+
+class ProgramadorEstadosServicios:
+    """Dueno del temporizador de comprobacion; vive en el hilo de la interfaz y no crea hilos.
+
+    after/after_cancel se inyectan. Ante incertidumbre o bloqueo por recursos el temporizador se
+    detiene y no se reintenta; el coordinador nunca se recrea para levantar un bloqueo.
+    """
+
+    def __init__(self, after, after_cancel, coordinador, habilitado,
+                 intervalo_ms=INTERVALO_ACTUALIZACION_ESTADOS_MS):
+        self._after = after
+        self._after_cancel = after_cancel
+        self.coordinador = coordinador
+        self.habilitado = bool(habilitado)
+        self.intervalo_ms = intervalo_ms
+        self.timer_id = None
+        self.cerrado = False
+        self.detenido_por_bloqueo = False
+        self.ultimo_resultado = None
+
+    def iniciar(self):
+        if (not self.habilitado or self.cerrado or self.detenido_por_bloqueo
+                or self.coordinador is None or self.timer_id is not None):
+            return False
+        self._ciclo()
+        return True
+
+    def detener(self):
+        self.cerrado = True
+        identificador, self.timer_id = self.timer_id, None
+        if identificador is not None:
+            try:
+                self._after_cancel(identificador)
+            except Exception:
+                logging.getLogger(__name__).warning("No se pudo cancelar el temporizador de estados.")
+
+    def _programar(self):
+        if self.cerrado or self.detenido_por_bloqueo or self.timer_id is not None:
+            return
+        self.timer_id = self._after(self.intervalo_ms, self._callback)
+
+    def _callback(self):
+        self.timer_id = None
+        if self.cerrado:
+            return
+        self._ciclo()
+
+    def _ciclo(self):
+        try:
+            resultado = self.coordinador.actualizar_si_corresponde()
+        except Exception:
+            logging.getLogger(__name__).exception("Fallo inesperado al actualizar estados de servicios.")
+            resultado = None
+        self.ultimo_resultado = resultado
+        if resultado is not None and resultado.estado in _ESTADOS_QUE_DETIENEN_EL_TEMPORIZADOR:
+            self.detenido_por_bloqueo = True
+            logging.getLogger(__name__).error(
+                "Actualizacion de estados detenida: %s. Requiere intervencion; no se reintenta.",
+                resultado.estado.value)
+            return
+        if resultado is not None and resultado.estado == EstadoActualizacion.ERROR:
+            logging.getLogger(__name__).warning("Actualizacion de estados fallida; se comprobara de nuevo.")
+        self._programar()
+
 
 class FMMasterApp(ctk.CTk):
 
@@ -62,7 +139,35 @@ class FMMasterApp(ctk.CTk):
         self.crear_menu_lateral()
         self.crear_panel_principal()
         self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.preparar_actualizacion_estados()
         self.mostrar_inicio()
+        self.iniciar_actualizacion_estados()
+
+    def preparar_actualizacion_estados(self):
+        """Crea una unica vez el coordinador y el programador; no escribe ni programa nada."""
+        if getattr(self, "programador_estados", None) is not None:
+            return self.programador_estados
+        coordinador = None
+        try:
+            coordinador = ActualizadorEstadosServicios(CONTEXTO_ACTUALIZACION_ESTADOS)
+        except Exception:
+            logging.getLogger(__name__).exception("No se pudo preparar la actualizacion de estados.")
+        self.programador_estados = ProgramadorEstadosServicios(
+            self.after, self.after_cancel, coordinador, ACTUALIZACION_ESTADOS_HABILITADA)
+        return self.programador_estados
+
+    def iniciar_actualizacion_estados(self):
+        try:
+            return self.programador_estados.iniciar()
+        except Exception:
+            logging.getLogger(__name__).exception("Fallo al iniciar la actualizacion de estados.")
+            return False
+
+    def destroy(self):
+        programador = getattr(self, "programador_estados", None)
+        if programador is not None:
+            programador.detener()
+        super().destroy()
 
     def configurar_estilos(self):
         estilo = ttk.Style(self)
