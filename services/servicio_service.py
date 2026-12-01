@@ -238,6 +238,53 @@ class ServicioService:
         return fila
 
     @staticmethod
+    def listar_solo_lectura(cliente_id, fecha_referencia):
+        """Equivalente de solo lectura de listar(cliente_id): mismas 13 columnas, filtro y orden.
+
+        estado_periodo (posicion 12) es la proyeccion de la regla comercial para fecha_referencia,
+        no el valor persistido: no confirma persistencia ni vigencia del coordinador. No escribe,
+        no confirma, no toca el coordinador y no normaliza nada. La fecha se valida antes de abrir
+        SQLite con el mismo criterio que recalcular_estados (date, datetime o texto AAAA-MM-DD).
+        Concurrencia: es una lectura SQLite ordinaria; puede fallar con "database is locked" si otro
+        escritor retiene un bloqueo incompatible (p. ej. EXCLUSIVE durante su commit en DELETE).
+        """
+        referencia = ServicioService._validar_fecha_referencia(fecha_referencia).isoformat()
+        conn = conectar()
+        try:
+            return conn.execute("""
+                SELECT
+                    id, cliente_id, concepto, descripcion, cantidad, importe,
+                    descuento, activo, (cantidad * importe) - descuento AS total,
+                    fecha_inicio, fecha_fin, renovable,
+                    (""" + _ESTADO_PERIODO_SQL + """) AS estado_periodo
+                FROM servicios
+                WHERE cliente_id=?
+                ORDER BY concepto
+            """, (referencia, referencia, cliente_id)).fetchall()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def obtener_solo_lectura(id_servicio, fecha_referencia):
+        """Equivalente de solo lectura de obtener(id_servicio): mismas 12 columnas.
+
+        Mismo contrato de fecha, proyeccion y concurrencia que listar_solo_lectura.
+        """
+        referencia = ServicioService._validar_fecha_referencia(fecha_referencia).isoformat()
+        conn = conectar()
+        try:
+            return conn.execute("""
+                SELECT
+                    id, cliente_id, concepto, descripcion, cantidad, importe,
+                    descuento, activo, fecha_inicio, fecha_fin, renovable,
+                    (""" + _ESTADO_PERIODO_SQL + """) AS estado_periodo
+                FROM servicios
+                WHERE id=?
+            """, (referencia, referencia, id_servicio)).fetchone()
+        finally:
+            conn.close()
+
+    @staticmethod
     def guardar(servicio):
         inicio = ServicioService._fecha(servicio.fecha_inicio or date.today())
         fin = ServicioService._fecha(servicio.fecha_fin) if str(servicio.fecha_fin or "").strip() else ServicioService.sumar_un_mes(inicio)
