@@ -346,7 +346,6 @@ class ServicioService:
     def listar_para_renovacion(fecha_referencia=None):
         referencia = ServicioService._fecha(fecha_referencia or date.today())
         fin_mes = ServicioService._fin_de_mes(referencia)
-        ServicioService.actualizar_estados_periodo(referencia)
         conn = conectar()
         cur = conn.cursor()
         cur.execute("""

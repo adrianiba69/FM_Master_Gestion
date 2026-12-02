@@ -267,8 +267,6 @@ class InventarioEstaticoTest(unittest.TestCase):
         self.assertEqual(encontrados, {
             ("servicio_service.py", "listar"),
             ("servicio_service.py", "obtener"),
-            ("servicio_service.py", "listar_para_renovacion"),
-            ("dashboard_service.py", "obtener_indicadores"),
             ("cierre_mensual_service.py", "analizar_servicios"),
         })
 
@@ -560,11 +558,18 @@ class ServicioServiceEscriturasImplicitasTest(BaseTemporal):
         self.assertEqual(instrumento.commits[0], len(estable))  # una escritura por fila
         self.assertEqual(_snapshot(self.ruta), estable)  # sin modificacion efectiva
 
-    def test_listar_obtener_y_listar_para_renovacion_escriben_aunque_no_cambie_nada(self):
+    def test_listar_y_obtener_escriben_aunque_no_cambie_nada_y_listar_para_renovacion_ya_no(self):
+        with self.subTest("listar_para_renovacion"):
+            instrumento = Instrumento(self.ruta)
+            estable = _snapshot(self.ruta)
+            with patch.object(servicio_mod, "conectar", instrumento), self._con_hoy():
+                ServicioService.listar_para_renovacion(D1)
+            self.assertEqual(instrumento.escrituras, set())
+            self.assertEqual(instrumento.commits, [])
+            self.assertEqual(_snapshot(self.ruta), estable)
         for nombre, llamada in (
             ("listar", lambda: ServicioService.listar(1)),
             ("obtener", lambda: ServicioService.obtener(1)),
-            ("listar_para_renovacion", lambda: ServicioService.listar_para_renovacion(D1)),
         ):
             with self.subTest(nombre):
                 instrumento = Instrumento(self.ruta)
@@ -584,11 +589,12 @@ class ServicioServiceEscriturasImplicitasTest(BaseTemporal):
         self.assertEqual(_estados(self.ruta)[1], "Vencido")  # persistido por una lectura
         self.assertEqual(ServicioService.obtener(3)[11], "Finalizado")
 
-    def test_las_lecturas_no_funcionan_sobre_conexion_de_solo_lectura(self):
+    def test_lecturas_legacy_no_funcionan_en_solo_lectura_y_listar_para_renovacion_si(self):
+        with patch.object(servicio_mod, "conectar", Instrumento(self.ruta, solo_lectura=True)):
+            self.assertIsInstance(ServicioService.listar_para_renovacion(D1), list)
         for nombre, llamada in (
             ("listar", lambda: ServicioService.listar(1)),
             ("obtener", lambda: ServicioService.obtener(1)),
-            ("listar_para_renovacion", lambda: ServicioService.listar_para_renovacion(D1)),
             ("actualizar_estados_periodo", lambda: ServicioService.actualizar_estados_periodo(D1)),
         ):
             with self.subTest(nombre):
@@ -701,17 +707,26 @@ class ConsumidoresDelEstadoTest(BaseTemporal):
         ids = {r["id"] for r in renovaciones}
         self.assertTrue({2, 7, 8}.issubset(ids))  # vencidos renovables aparecen por fecha_fin
 
-    def test_dashboard_dispara_el_recalculo_y_lo_confirma(self):
+    def test_dashboard_obtiene_resultados_sin_recalcular_ni_modificar_estados_persistidos(self):
         mock_backup = MagicMock()
         mock_backup.existe_backup_del_dia.return_value = True
+        antes = _snapshot(self.ruta)
         self.assertEqual(_estados(self.ruta)[2], "Activo")
         with hoy_en(D1), patch.object(dashboard_mod, "BackupService", mock_backup), \
                 patch.object(notificacion_mod, "BackupService", mock_backup), \
-                patch.object(ServicioService, "actualizar_estados_periodo",
-                             wraps=ServicioService.actualizar_estados_periodo) as espia:
-            DashboardService.obtener_indicadores()
-        espia.assert_called_once_with(D1)
-        self.assertEqual(_estados(self.ruta)[2], "Vencido")
+                patch.object(ServicioService, "actualizar_estados_periodo") as actualizar, \
+                patch.object(ServicioService, "recalcular_estados") as recalcular:
+            datos = DashboardService.obtener_indicadores()
+        actualizar.assert_not_called()
+        recalcular.assert_not_called()
+        self.assertEqual(_snapshot(self.ruta), antes)  # estado_periodo sigue obsoleto
+        self.assertEqual(_estados(self.ruta)[2], "Activo")
+        con = _abrir(self.ruta)
+        vencidos = con.execute(
+            "SELECT COUNT(*) FROM servicios WHERE activo=1 AND fecha_fin<?", (D1.isoformat(),)).fetchone()[0]
+        con.close()
+        self.assertGreater(vencidos, 0)
+        self.assertEqual(datos["servicios_vencidos"], vencidos)  # calculado por fecha_fin
 
     def test_el_recalculo_con_otra_fecha_cambia_estados_persistidos_que_leen_los_informes(self):
         ServicioService.actualizar_estados_periodo(D2)

@@ -25,7 +25,6 @@ class DashboardService:
             inicio_mes_siguiente = inicio_mes.replace(month=inicio_mes.month + 1)
         limite_vencimientos = hoy + timedelta(days=30)
         limite_servicios = hoy + timedelta(days=7)
-        ServicioService.actualizar_estados_periodo(hoy)
         resumenes_pendientes = ResumenService.contar_clientes_pendientes(hoy)
         agenda = TareaService.resumen_dashboard()
         seguimientos = ContactoService.resumen_dashboard()
