@@ -14,6 +14,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 
 from database import conectar
 from runtime_paths import EXPORTS_DIR
+from services.servicio_service import _ESTADO_PERIODO_SQL
 
 
 class InformesService:
@@ -62,12 +63,16 @@ class InformesService:
         if desde and hasta and desde > hasta:
             raise ValueError("La fecha desde no puede ser posterior a la fecha hasta.")
         estado = None if estado in (None, "", "Todos") else estado
+        # Referencia comercial unica de esta generacion; solo proyecta estados, no filtra fechas.
+        referencia = date.today()
 
         metodos = {
             "Clientes activos": cls._clientes_activos,
             "Clientes con saldo pendiente": cls._clientes_saldo,
-            "Servicios activos": cls._servicios_activos,
-            "Servicios próximos a vencer": cls._servicios_vencer,
+            "Servicios activos": lambda _desde, _hasta, _cliente_id, _estado: cls._servicios_activos(
+                _desde, _hasta, _cliente_id, _estado, referencia=referencia),
+            "Servicios próximos a vencer": lambda _desde, _hasta, _cliente_id, _estado: cls._servicios_vencer(
+                _desde, _hasta, _cliente_id, _estado, referencia=referencia),
             "Resúmenes emitidos por período": cls._resumenes_periodo,
             "Cobros por período": cls._cobros_periodo,
             "Facturación mensual": cls._facturacion_mensual,
@@ -97,9 +102,19 @@ class InformesService:
     @staticmethod
     def _consultar(consulta, parametros=()):
         conn = conectar()
-        cur = conn.cursor()
-        cur.execute(consulta, parametros)
-        filas = cur.fetchall()
+        try:
+            cur = conn.cursor()
+            cur.execute(consulta, parametros)
+            filas = cur.fetchall()
+        except BaseException as error:
+            try:
+                conn.close()
+            except Exception as error_cierre:
+                error.add_note(
+                    f"Ademas fallo el cierre de la conexion ({error_cierre!r}); "
+                    "no puede afirmarse que los recursos SQLite hayan sido liberados."
+                )
+            raise
         conn.close()
         return filas
 
@@ -151,25 +166,26 @@ class InformesService:
         return ("ID", "Cliente", "Facturado", "Cobrado", "Saldo", "Estado"), filas
 
     @classmethod
-    def _servicios_activos(cls, desde, hasta, cliente_id, estado):
-        hoy = date.today().isoformat()
+    def _servicios_activos(cls, desde, hasta, cliente_id, estado, referencia=None):
+        referencia = (referencia or date.today()).isoformat()
+        hoy = referencia
         condiciones = ["s.activo=1", "s.fecha_inicio<=?", "s.fecha_fin>=?"]
         parametros = [hasta or hoy, desde or hoy]
         if cliente_id:
             condiciones.append("s.cliente_id=?")
             parametros.append(cliente_id)
         if estado in ("Activo", "Vencido", "Finalizado"):
-            condiciones.append("LOWER(s.estado_periodo)=LOWER(?)")
-            parametros.append(estado)
+            condiciones.append(f"LOWER(({_ESTADO_PERIODO_SQL}))=LOWER(?)")
+            parametros.extend([referencia, referencia, estado])
         filas = cls._consultar(f"""
             SELECT COALESCE(NULLIF(c.razon_social, ''), c.nombre),
                    s.concepto, s.fecha_inicio, s.fecha_fin, s.cantidad,
                    s.importe, s.descuento,
-                   (s.cantidad*s.importe)-s.descuento, s.estado_periodo
+                   (s.cantidad*s.importe)-s.descuento, ({_ESTADO_PERIODO_SQL})
             FROM servicios s JOIN clientes c ON c.id=s.cliente_id
             WHERE {' AND '.join(condiciones)}
             ORDER BY 1, s.concepto
-        """, parametros)
+        """, [referencia, referencia, *parametros])
         return (
             "Cliente", "Concepto", "Fecha inicio", "Fecha fin", "Cantidad",
             "Importe", "Descuento", "Total", "Estado",
@@ -217,25 +233,27 @@ class InformesService:
         ), filas
 
     @classmethod
-    def _servicios_vencer(cls, desde, hasta, cliente_id, estado):
-        inicio = desde or date.today().isoformat()
-        fin = hasta or (date.today() + timedelta(days=7)).isoformat()
+    def _servicios_vencer(cls, desde, hasta, cliente_id, estado, referencia=None):
+        referencia = referencia or date.today()
+        inicio = desde or referencia.isoformat()
+        fin = hasta or (referencia + timedelta(days=7)).isoformat()
+        referencia = referencia.isoformat()
         condiciones = ["s.activo=1", "s.fecha_fin BETWEEN ? AND ?"]
         parametros = [inicio, fin]
         if cliente_id:
             condiciones.append("s.cliente_id=?")
             parametros.append(cliente_id)
         if estado in ("Activo", "Vencido", "Finalizado"):
-            condiciones.append("LOWER(s.estado_periodo)=LOWER(?)")
-            parametros.append(estado)
+            condiciones.append(f"LOWER(({_ESTADO_PERIODO_SQL}))=LOWER(?)")
+            parametros.extend([referencia, referencia, estado])
         filas = cls._consultar(f"""
             SELECT COALESCE(NULLIF(c.razon_social, ''), c.nombre),
                    s.concepto, s.fecha_inicio, s.fecha_fin, s.importe,
-                   s.renovable, s.estado_periodo
+                   s.renovable, ({_ESTADO_PERIODO_SQL})
             FROM servicios s JOIN clientes c ON c.id=s.cliente_id
             WHERE {' AND '.join(condiciones)}
             ORDER BY s.fecha_fin, 1
-        """, parametros)
+        """, [referencia, referencia, *parametros])
         return ("Cliente", "Concepto", "Fecha inicio", "Fecha fin", "Importe", "Renovable", "Estado"), filas
 
     @classmethod

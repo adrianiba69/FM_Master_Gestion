@@ -656,10 +656,35 @@ class ConsumidoresDelEstadoTest(BaseTemporal):
         _, filas = InformesService._servicios_vencer("2020-01-01", "2030-01-01", None, estado)
         return sorted(f[1] for f in filas)
 
-    def test_informes_con_filtro_de_estado_muestra_datos_obsoletos_sin_recalculo(self):
-        self.assertEqual(self._informe("Vencido"), [])  # el estado persistido esta obsoleto
+    def test_informes_con_filtro_de_estado_proyectan_estados_sin_recalculo(self):
+        from services import informes_service as informes_mod
+
+        # Con referencia D1 (ESPERADO_D1, activos y con fecha_fin en el rango 2020-2030):
+        # Vencido = renovables con fecha_fin < D1: 2 (2025-02-01), 7 (2023-02-28), 8 (2025-01-31).
+        # Finalizado = no renovables con fecha_fin < D1: 3 (2025-02-01), 6 (2024-02-29).
+        # Activo = fecha_fin >= D1: 1 (2025-03-31), 5 (2025-03-15, igual a la referencia), 9 (2025-04-15).
+        # El 4 esta inactivo y queda fuera de todos los informes.
+        esperado = {
+            "Vencido": ["Servicio 2", "Servicio 7", "Servicio 8"],
+            "Finalizado": ["Servicio 3", "Servicio 6"],
+            "Activo": ["Servicio 1", "Servicio 5", "Servicio 9"],
+        }
+        antes = _snapshot(self.ruta)
+        self.assertTrue(all(fila[-2] == "Activo" or fila[0] == 4 for fila in antes))  # persistido obsoleto
+        with fecha_del_sistema(D1, informes_mod), \
+                patch.object(ServicioService, "actualizar_estados_periodo") as actualizar, \
+                patch.object(ServicioService, "recalcular_estados") as recalcular:
+            proyectado = {estado: self._informe(estado) for estado in esperado}
+            _, filas = InformesService._servicios_vencer("2020-01-01", "2030-01-01", None, None)
+        self.assertEqual(proyectado, esperado)
+        self.assertEqual({f[1]: f[6] for f in filas}["Servicio 2"], "Vencido")
+        actualizar.assert_not_called()
+        recalcular.assert_not_called()
+        self.assertEqual(_snapshot(self.ruta), antes)  # nada persistido cambio
+        # Tras un recalculo real para la misma fecha, el resultado es identico al proyectado.
         ServicioService.actualizar_estados_periodo(D1)
-        self.assertIn("Servicio 2", self._informe("Vencido"))
+        with fecha_del_sistema(D1, informes_mod):
+            self.assertEqual({estado: self._informe(estado) for estado in esperado}, esperado)
 
     def test_notificaciones_dashboard_y_renovaciones_leen_fecha_fin_no_estado_periodo(self):
         mock_backup = MagicMock()
