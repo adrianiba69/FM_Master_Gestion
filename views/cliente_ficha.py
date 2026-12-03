@@ -1,5 +1,6 @@
 import os
 from copy import deepcopy
+from datetime import date
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -102,7 +103,9 @@ class FichaClienteFrame(ctk.CTkFrame):
                 observaciones = fila[18] if len(fila) > 18 else ""
                 datos["observaciones"] = observaciones or ""
 
-            servicios = ServicioService.listar(cliente_id)
+            # Una unica fecha de referencia por normalizacion; no se conserva entre recargas.
+            referencia = date.today()
+            servicios = ServicioService.listar_solo_lectura(cliente_id, referencia)
             if servicios:
                 datos["servicios_activos"] = [
                     {
