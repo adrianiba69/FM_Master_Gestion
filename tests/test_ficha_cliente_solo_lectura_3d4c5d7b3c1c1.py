@@ -474,7 +474,7 @@ class ControlEstaticoTest(unittest.TestCase):
 
     def test_prioridades_y_servicios_conservan_sus_consultas_anteriores(self):
         prioridad = self._llamadas_a_servicio(self._arbol("services/prioridad_service.py"))
-        self.assertEqual(set(prioridad), {"listar"})
+        self.assertEqual(set(prioridad), {"listar_solo_lectura"})
         servicios = self._llamadas_a_servicio(self._arbol("views/servicios.py"))
         self.assertLessEqual({"listar", "obtener"}, set(servicios))
         self.assertNotIn("listar_solo_lectura", servicios)

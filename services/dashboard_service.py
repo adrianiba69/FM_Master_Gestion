@@ -1,4 +1,7 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+
+_TipoFecha = date  # alias fijo: isinstance no depende de que otros modulos reemplacen `date`
+_TipoFechaHora = datetime
 
 from database import conectar
 from services.backup_service import BackupService
@@ -13,8 +16,15 @@ from services.tarea_service import TareaService
 class DashboardService:
 
     @staticmethod
-    def obtener_indicadores():
-        hoy = date.today()
+    def obtener_indicadores(fecha_referencia=None):
+        if fecha_referencia is None:
+            hoy = date.today()
+        elif isinstance(fecha_referencia, _TipoFechaHora):
+            hoy = fecha_referencia.date()
+        elif isinstance(fecha_referencia, _TipoFecha):
+            hoy = fecha_referencia
+        else:
+            raise TypeError("fecha_referencia debe ser date, datetime o None")
         inicio_mes = hoy.replace(day=1)
         if inicio_mes.month == 12:
             inicio_mes_siguiente = inicio_mes.replace(

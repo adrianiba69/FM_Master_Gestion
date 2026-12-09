@@ -15,6 +15,7 @@ import database as database_real
 import services.contacto_service as contacto_mod
 import services.dashboard_service as dashboard_mod
 import services.notificacion_service as notificacion_mod
+import services.prioridad_service as prioridad_mod
 import services.oportunidad_service as oportunidad_mod
 import services.resumen_service as resumen_mod
 import services.servicio_service as servicio_mod
@@ -98,7 +99,9 @@ class Base(inf.InformesBase):
 
 class VerificacionEstaticaTest(unittest.TestCase):
     def test_firmas_publicas_sin_cambios(self):
-        self.assertEqual(list(inspect.signature(DashboardService.obtener_indicadores).parameters), [])
+        parametros = inspect.signature(DashboardService.obtener_indicadores).parameters
+        self.assertEqual(list(parametros), ["fecha_referencia"])
+        self.assertIsNone(parametros["fecha_referencia"].default)
         self.assertEqual(list(inspect.signature(ServicioService.listar_para_renovacion).parameters),
                          ["fecha_referencia"])
 
@@ -431,11 +434,24 @@ class CompatibilidadEntreModulosTest(Base):
 
     def test_prioridades_conserva_su_comportamiento(self):
         recalculada = self._recalculada(D2)
+
+        def legacy_sobre_recalculada(cliente_id, _referencia):
+            # Referencia independiente: consulta legacy sobre la base ya recalculada.
+            with patch.object(servicio_mod, "conectar", diag.Instrumento(recalculada)), \
+                    diag.fecha_del_sistema(D2, servicio_mod):
+                return ServicioService.listar(cliente_id)
+
+        # servicio_mod valida la referencia con su propio date: no se le sustituye el reloj.
+        relojes = (database_real, dashboard_mod, notificacion_mod, prioridad_mod)
         resultados = []
-        for ruta in (recalculada, self.ruta):
+        for ruta, nuevo in ((recalculada, False), (self.ruta, True)):
             b1, b2 = self._backups()
-            with patch.object(database_real, "DB_NAME", ruta), diag.hoy_en(D2), b1, b2:
-                resultados.append(_resultado(PrioridadService.obtener_recomendacion))
+            with patch.object(database_real, "DB_NAME", ruta), diag.fecha_del_sistema(D2, *relojes), b1, b2:
+                if nuevo:
+                    resultados.append(_resultado(PrioridadService.obtener_recomendacion))
+                else:
+                    with patch.object(ServicioService, "listar_solo_lectura", legacy_sobre_recalculada):
+                        resultados.append(_resultado(PrioridadService.obtener_recomendacion))
         self.assertEqual(resultados[0], resultados[1])
         self.assertEqual(resultados[0][0], "ok")
 

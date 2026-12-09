@@ -18,11 +18,13 @@ class PrioridadService:
 
     @staticmethod
     def obtener_recomendacion():
-        prioridad_cliente = PrioridadService._obtener_cliente_prioritario()
+        # Una unica fecha de referencia por recomendacion; no se conserva entre llamadas.
+        referencia = date.today()
+        prioridad_cliente = PrioridadService._obtener_cliente_prioritario(referencia)
         if prioridad_cliente is not None:
             return prioridad_cliente
 
-        indicadores = DashboardService.obtener_indicadores() or {}
+        indicadores = DashboardService.obtener_indicadores(referencia) or {}
         agenda = indicadores.get("agenda") or {}
         seguimientos = indicadores.get("seguimientos") or {}
 
@@ -78,8 +80,8 @@ class PrioridadService:
         }
 
     @staticmethod
-    def _obtener_cliente_prioritario():
-        hoy = date.today().isoformat()
+    def _obtener_cliente_prioritario(referencia):
+        hoy = referencia.isoformat()
         mejor = None
 
         for cliente in ClienteService.listar():
@@ -134,7 +136,7 @@ class PrioridadService:
                 else:
                     motivos.append(f"Tiene {seguimientos_atrasados} seguimientos atrasados")
 
-            servicios = ServicioService.listar(cliente_id)
+            servicios = ServicioService.listar_solo_lectura(cliente_id, referencia)
             servicios_vencidos = sum(
                 1
                 for servicio in servicios
