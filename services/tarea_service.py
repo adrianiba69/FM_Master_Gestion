@@ -2,6 +2,17 @@ from datetime import date, datetime, timedelta
 
 from database import conectar
 
+_TipoFechaHora = datetime  # alias fijo: isinstance no depende de que se reemplace `datetime`
+
+
+def _resolver_ahora(ahora):
+    """Instante local de la operacion: el recibido o una unica captura del reloj."""
+    if ahora is None:
+        return datetime.now()
+    if not isinstance(ahora, _TipoFechaHora):
+        raise TypeError("ahora debe ser datetime o None")
+    return ahora
+
 
 class TareaService:
     TIPOS = (
@@ -17,8 +28,9 @@ class TareaService:
     PRIORIDADES = ("Baja", "Media", "Alta")
 
     @staticmethod
-    def listar(filtro="Todas", cliente_id=None, texto=""):
-        hoy = date.today()
+    def listar(filtro="Todas", cliente_id=None, texto="", *, ahora=None):
+        ahora = _resolver_ahora(ahora)
+        hoy = ahora.date()
         condiciones = []
         parametros = []
 
@@ -38,7 +50,7 @@ class TareaService:
                 (t.fecha<? OR (t.fecha=? AND t.hora<?))
                 AND t.estado NOT IN ('Completada', 'Cancelada')
             """)
-            parametros.extend((hoy.isoformat(), hoy.isoformat(), datetime.now().strftime("%H:%M")))
+            parametros.extend((hoy.isoformat(), hoy.isoformat(), ahora.strftime("%H:%M")))
 
         if cliente_id is not None:
             condiciones.append("t.cliente_id=?")
@@ -144,9 +156,10 @@ class TareaService:
         return actualizado
 
     @staticmethod
-    def resumen_dashboard():
-        hoy = date.today().isoformat()
-        ahora = datetime.now().strftime("%H:%M")
+    def resumen_dashboard(*, ahora=None):
+        instante = _resolver_ahora(ahora)
+        hoy = instante.date().isoformat()
+        ahora = instante.strftime("%H:%M")
         conn = conectar()
         cur = conn.cursor()
         cur.execute("""

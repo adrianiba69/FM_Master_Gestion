@@ -7,13 +7,9 @@ ALCANCE REAL DE LA COHERENCIA TEMPORAL (limitado a proposito)
   proyeccion de estados de servicios, los calculos propios de Prioridades, la referencia transmitida al
   Dashboard y los calculos temporales propios del Dashboard (incluida ResumenService.contar_clientes_pendientes).
 
-  NO coherente (relojes propios, sin parametro de fecha; documentado en DependenciasPendientesTest):
-    - TareaService.listar("Vencidas") usa date.today() y datetime.now() (camino por cliente).
-    - TareaService.resumen_dashboard, ContactoService.resumen_dashboard, OportunidadService.resumen_dashboard
-      y NotificacionService.resumen_dashboard (camino de fallback hacia Dashboard).
-  ContactoService.listar NO usa reloj: la comparacion de seguimientos usa la fecha de Prioridades.
-  Si una operacion atraviesa un cambio de dia u hora, esos resultados (tareas vencidas, agenda, seguimientos,
-  oportunidades y alertas del Dashboard) pueden diferir de los calculados con la referencia capturada.
+  Desde 2C.1 la referencia es un datetime (obtener_recomendacion(ahora=None)) y tambien se transmite a
+  TareaService.listar("Vencidas", ahora=...) y a los resumen_dashboard de Tarea, Contacto, Oportunidad y
+  Notificacion (ver DependenciasPendientesTest). La coherencia conjunta de la pantalla Inicio sigue pendiente (2C.2).
 """
 import ast
 import inspect
@@ -57,8 +53,6 @@ _tipos_ext = dash._tipos_ext
 RELOJES = (database_real, servicio_mod, dashboard_mod, notificacion_mod, prioridad_mod, tarea_mod,
            contacto_mod, oportunidad_mod, resumen_mod)
 MODULOS_CONEXION = (cliente_mod, cobro_mod, servicio_mod) + dash.MODULOS_DASHBOARD
-# Indicadores calculados solo con la referencia (el resto usa relojes propios pendientes).
-AJENOS_AL_REFERENCIA = ("agenda", "seguimientos", "oportunidades", "alertas")
 
 
 def _baja(*ids):
@@ -122,15 +116,19 @@ ESCENARIOS = {
 }
 
 
-def _reloj(*fechas):
-    """Clase date cuyo today() entrega fechas sucesivas (repite la ultima) y cuenta las llamadas."""
-    llamadas = []
+def _reloj(*instantes):
+    """Clase datetime cuyo now() entrega instantes sucesivos (repite el ultimo) y cuenta las llamadas.
 
-    class Reloj(date):
+    Cada instante puede ser un datetime o un date (se combina con 12:00).
+    """
+    llamadas = []
+    fijos = [i if isinstance(i, datetime) else datetime.combine(i, time(12, 0)) for i in instantes]
+
+    class Reloj(datetime):
         @classmethod
-        def today(cls):
+        def now(cls, tz=None):
             llamadas.append(1)
-            return fechas[min(len(llamadas), len(fechas)) - 1]
+            return fijos[min(len(llamadas), len(fijos)) - 1]
 
     return Reloj, llamadas
 
@@ -172,7 +170,7 @@ class PBase(dash.Base):
         with ExitStack() as pila:
             pila.enter_context(patch.object(database_real, "DB_NAME", ruta))
             if ref is not None:
-                pila.enter_context(diag.fecha_del_sistema(ref, *relojes))
+                pila.enter_context(dash.instante_del_sistema(ref, *relojes))
             pila.enter_context(b1)
             pila.enter_context(b2)
             if conectar is not None:
@@ -241,8 +239,7 @@ class EquivalenciaFuncionalTest(PBase):
         with self._ctx(self.ruta, D1):
             obtenido = DashboardService.obtener_indicadores(D2)
         for clave in esperado:
-            if clave not in AJENOS_AL_REFERENCIA:
-                self.assertEqual(_tipos_ext(obtenido[clave]), _tipos_ext(esperado[clave]), clave)
+            self.assertEqual(_tipos_ext(obtenido[clave]), _tipos_ext(esperado[clave]), clave)
 
     def test_dashboard_rechaza_referencias_no_fecha_antes_de_abrir_la_base(self):
         conexion = Mock()
@@ -254,24 +251,26 @@ class EquivalenciaFuncionalTest(PBase):
 
     def test_dashboard_sin_argumentos_captura_su_reloj_una_sola_vez(self):
         reloj, llamadas = _reloj(D1, D2, D2)
-        with self._ctx(self.ruta), patch.object(dashboard_mod, "date", reloj):
+        with self._ctx(self.ruta), patch.object(dashboard_mod, "datetime", reloj):
             DashboardService.obtener_indicadores()
         self.assertEqual(len(llamadas), 1)
 
     def test_firmas_publicas(self):
-        self.assertEqual(list(inspect.signature(PrioridadService.obtener_recomendacion).parameters), [])
+        parametros_recomendacion = inspect.signature(PrioridadService.obtener_recomendacion).parameters
+        self.assertEqual(list(parametros_recomendacion), ["ahora"])
+        self.assertIsNone(parametros_recomendacion["ahora"].default)
         parametros = inspect.signature(DashboardService.obtener_indicadores).parameters
         self.assertEqual(list(parametros), ["fecha_referencia"])
         self.assertIsNone(parametros["fecha_referencia"].default)
         self.assertEqual(list(inspect.signature(PrioridadService._obtener_cliente_prioritario).parameters),
-                         ["referencia"])
+                         ["ahora"])
 
 
 class CoherenciaTemporalTest(PBase):
     def _espiar(self, ruta, relojes, acceso="ro"):
         """Ejecuta una recomendacion con el reloj de Prioridades controlado; el resto, intacto."""
         reloj, llamadas = _reloj(*relojes)
-        with self._ctx(ruta, None, Estricto(ruta, acceso)), patch.object(prioridad_mod, "date", reloj), \
+        with self._ctx(ruta, None, Estricto(ruta, acceso)), patch.object(prioridad_mod, "datetime", reloj), \
                 patch.object(ServicioService, "listar_solo_lectura",
                              wraps=ServicioService.listar_solo_lectura) as consulta, \
                 patch.object(DashboardService, "obtener_indicadores",
@@ -305,7 +304,7 @@ class CoherenciaTemporalTest(PBase):
     def test_cada_recomendacion_toma_una_referencia_nueva(self):
         ruta = self._escenario("base")
         reloj, llamadas = _reloj(D1, D2)
-        with self._ctx(ruta, None, Estricto(ruta, "ro")), patch.object(prioridad_mod, "date", reloj), \
+        with self._ctx(ruta, None, Estricto(ruta, "ro")), patch.object(prioridad_mod, "datetime", reloj), \
                 patch.object(ServicioService, "listar_solo_lectura",
                              wraps=ServicioService.listar_solo_lectura) as consulta:
             PrioridadService.obtener_recomendacion()
@@ -319,7 +318,7 @@ class CoherenciaTemporalTest(PBase):
         ruta = self._escenario("fallback")
         resultado, llamadas, _, indicadores = self._espiar(ruta, (D1, D2, D2, D2))
         self.assertEqual(len(llamadas), 1)
-        indicadores.assert_called_once_with(D1)
+        indicadores.assert_called_once_with(datetime.combine(D1, time(12, 0)))
         with self._ctx(ruta, D1):
             vencidos_d1 = DashboardService.obtener_indicadores(D1)["servicios_vencidos"]
             vencidos_d2 = DashboardService.obtener_indicadores(D2)["servicios_vencidos"]
@@ -336,22 +335,25 @@ class CoherenciaTemporalTest(PBase):
 
 
 class DependenciasPendientesTest(PBase):
-    """Documenta (sin ocultar) los relojes propios que siguen fuera de la referencia."""
+    """Documenta la propagacion de la referencia a los servicios dependientes (2C.1)."""
 
-    def test_servicios_con_reloj_propio_no_reciben_fecha(self):
+    def test_servicios_dependientes_reciben_la_referencia_por_palabra_clave(self):
         for metodo in (TareaService.resumen_dashboard, ContactoService.resumen_dashboard,
                        OportunidadService.resumen_dashboard, NotificacionService.resumen_dashboard):
             with self.subTest(metodo.__qualname__):
-                self.assertEqual(list(inspect.signature(metodo).parameters), [])
-                self.assertRegex(inspect.getsource(metodo), r"date\.today\(\)|datetime\.now\(\)")
-        self.assertEqual(list(inspect.signature(TareaService.listar).parameters), ["filtro", "cliente_id", "texto"])
-        self.assertRegex(inspect.getsource(TareaService.listar), r"date\.today\(\)")
-        self.assertRegex(inspect.getsource(TareaService.listar), r"datetime\.now\(\)")
+                parametros = inspect.signature(metodo).parameters
+                self.assertEqual(list(parametros), ["ahora"])
+                self.assertEqual(parametros["ahora"].kind, inspect.Parameter.KEYWORD_ONLY)
+                self.assertIsNone(parametros["ahora"].default)
+        parametros = inspect.signature(TareaService.listar).parameters
+        self.assertEqual(list(parametros), ["filtro", "cliente_id", "texto", "ahora"])
+        self.assertEqual(parametros["ahora"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(parametros["ahora"].default)
 
     def test_contacto_listar_no_usa_reloj(self):
         self.assertNotRegex(inspect.getsource(ContactoService.listar), r"today\(|now\(")
 
-    def test_tareas_vencidas_siguen_el_reloj_de_tareas_y_no_la_referencia(self):
+    def test_tareas_vencidas_siguen_la_referencia_de_prioridades_y_no_el_reloj_de_tareas(self):
         con = sqlite3.connect(self.ruta)
         con.execute(_baja(1, 2, 4, 5))
         _tarea(con, 3, "2025-03-20")  # no vencida el D1, vencida el D2
@@ -359,25 +361,26 @@ class DependenciasPendientesTest(PBase):
         con.close()
         resultados = {}
         for reloj_tareas in (D1, D2):
-            reloj, _ = _reloj(reloj_tareas)
+            reloj, llamadas = _reloj(reloj_tareas)
             prioridad, _ = _reloj(D1)
-            with self._ctx(self.ruta, None, Estricto(self.ruta, "ro")), patch.object(prioridad_mod, "date", prioridad), \
-                    patch.object(tarea_mod, "date", reloj):
+            with self._ctx(self.ruta, None, Estricto(self.ruta, "ro")), \
+                    patch.object(prioridad_mod, "datetime", prioridad), patch.object(tarea_mod, "datetime", reloj):
                 resultados[reloj_tareas] = PrioridadService.obtener_recomendacion()
-        self.assertEqual(resultados[D1]["cliente_id"], None)  # referencia D1 y tareas D1: sin prioridad por cliente
-        self.assertEqual(resultados[D2]["cliente_id"], 3)  # misma referencia D1, pero Tareas usa su propio reloj
-        self.assertTrue(any("tarea vencida" in m for m in resultados[D2]["motivos"]))
+            self.assertEqual(llamadas, [])  # Tareas no consulta su reloj: recibe la referencia
+        self.assertEqual(resultados[D1], resultados[D2])
+        self.assertIsNone(resultados[D1]["cliente_id"])  # referencia D1: la tarea no esta vencida
 
-    def test_agenda_del_dashboard_sigue_el_reloj_de_tareas_y_no_la_referencia(self):
+    def test_agenda_del_dashboard_sigue_la_referencia_y_no_el_reloj_de_tareas(self):
         con = sqlite3.connect(self.ruta)
         _tarea(con, 1, "2025-03-20")
         con.commit()
         con.close()
-        reloj, _ = _reloj(date(2025, 3, 20))
-        with self._ctx(self.ruta), patch.object(tarea_mod, "date", reloj):
-            datos = DashboardService.obtener_indicadores(D1)
-        self.assertEqual(datos["tareas_hoy"], 0)  # calculo propio del Dashboard: usa la referencia
-        self.assertEqual(datos["agenda"]["pendientes_hoy"], 1)  # TareaService: reloj propio (pendiente)
+        reloj, llamadas = _reloj(date(2025, 3, 20))
+        with self._ctx(self.ruta), patch.object(tarea_mod, "datetime", reloj):
+            datos = DashboardService.obtener_indicadores(datetime.combine(D1, time(12, 0)))
+        self.assertEqual(llamadas, [])
+        self.assertEqual(datos["tareas_hoy"], 0)
+        self.assertEqual(datos["agenda"]["pendientes_hoy"], 0)  # ahora coherente con la referencia
 
 
 class SeguridadSqliteTest(PBase):
@@ -560,21 +563,24 @@ class ControlEstaticoTest(unittest.TestCase):
 
     def test_una_sola_captura_de_fecha_y_se_transmite(self):
         arbol = self._arbol("services/prioridad_service.py")
-        capturas = [n for n in ast.walk(arbol) if isinstance(n, ast.Call) and ast.unparse(n) == "date.today()"]
+        capturas = [n for n in ast.walk(arbol) if isinstance(n, ast.Call) and ast.unparse(n) == "datetime.now()"]
         self.assertEqual(len(capturas), 1)
+        self.assertFalse([n for n in ast.walk(arbol) if isinstance(n, ast.Call) and ast.unparse(n) == "date.today()"])
         recomendacion = next(n for n in ast.walk(arbol) if isinstance(n, ast.FunctionDef)
                              and n.name == "obtener_recomendacion")
         self.assertIn(capturas[0], list(ast.walk(recomendacion)))
         textos = {ast.unparse(n) for n in ast.walk(recomendacion) if isinstance(n, ast.Call)}
-        self.assertIn("PrioridadService._obtener_cliente_prioritario(referencia)", textos)
-        self.assertIn("DashboardService.obtener_indicadores(referencia)", textos)
+        self.assertIn("PrioridadService._obtener_cliente_prioritario(ahora)", textos)
+        self.assertIn("DashboardService.obtener_indicadores(ahora)", textos)
         self.assertFalse([n for n in ast.walk(arbol) if isinstance(n, (ast.Global, ast.Nonlocal))])
 
     def test_dashboard_captura_su_fecha_por_defecto_una_vez(self):
         arbol = self._arbol("services/dashboard_service.py")
         metodo = next(n for n in ast.walk(arbol) if isinstance(n, ast.FunctionDef)
                       and n.name == "obtener_indicadores")
-        self.assertEqual(len([n for n in ast.walk(metodo) if ast.unparse(n) == "date.today()"]), 1)
+        # Dos ramas excluyentes (None / date): solo una se ejecuta por llamada.
+        self.assertEqual(len([n for n in ast.walk(metodo) if ast.unparse(n) == "datetime.now()"]), 2)
+        self.assertFalse([n for n in ast.walk(metodo) if ast.unparse(n) == "date.today()"])
         self.assertEqual(ast.unparse(metodo.args), "fecha_referencia=None")
         self.assertFalse(self._llamadas_a_servicio(arbol))
 

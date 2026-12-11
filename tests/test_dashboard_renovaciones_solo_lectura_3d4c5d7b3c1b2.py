@@ -7,7 +7,8 @@ import inspect
 import shutil
 import sqlite3
 import unittest
-from datetime import date, timedelta
+from contextlib import ExitStack, contextmanager
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
@@ -35,6 +36,42 @@ REFERENCIAS = inf.REFERENCIAS
 MODULOS_DASHBOARD = (dashboard_mod, resumen_mod, tarea_mod, contacto_mod, oportunidad_mod, notificacion_mod)
 COLUMNAS_RENOVACION = ("id", "cliente_id", "cliente", "concepto", "fecha_inicio", "fecha_fin",
                        "importe", "descuento", "estado")
+HORA_FIJA = time(12, 0)
+# Modulos que, desde 2C.1, capturan datetime.now(); en los demas solo se fija date.today().
+MODULOS_CON_DATETIME = (dashboard_mod, notificacion_mod, prioridad_mod, tarea_mod, contacto_mod, oportunidad_mod)
+
+
+@contextmanager
+def instante_del_sistema(referencia, *modulos):
+    """Fija date.today() y datetime.now() con un mismo instante (solo en memoria).
+
+    `referencia` es un date (se combina con HORA_FIJA) o un datetime exacto.
+    """
+    instante = referencia if isinstance(referencia, datetime) else datetime.combine(referencia, HORA_FIJA)
+    hoy = instante.date()
+
+    class FechaFija(date):
+        @classmethod
+        def today(cls):
+            return hoy
+
+    class FechaHoraFija(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instante
+
+    with ExitStack() as pila:
+        for modulo in modulos:
+            if hasattr(modulo, "date"):
+                pila.enter_context(patch.object(modulo, "date", FechaFija))
+            if modulo in MODULOS_CON_DATETIME:
+                pila.enter_context(patch.object(modulo, "datetime", FechaHoraFija))
+        yield
+
+
+def hoy_en(referencia):
+    """Equivalente de diag.hoy_en que controla tambien datetime.now() de los modulos de lectura."""
+    return instante_del_sistema(referencia, database_real, servicio_mod, *MODULOS_CON_DATETIME)
 
 
 def _resultado(llamada):
@@ -80,7 +117,7 @@ class Base(inf.InformesBase):
     def _dashboard(self, ruta, ref):
         """Dashboard sobre la copia indicada (todos los servicios usan database.DB_NAME)."""
         b1, b2 = self._backups()
-        with patch.object(database_real, "DB_NAME", ruta), diag.hoy_en(ref), b1, b2:
+        with patch.object(database_real, "DB_NAME", ruta), hoy_en(ref), b1, b2:
             return DashboardService.obtener_indicadores()
 
     def _renovaciones(self, ruta, ref):
@@ -277,7 +314,7 @@ class SeguridadSqliteTest(Base):
     def test_dashboard_sin_escrituras_sobre_servicios(self):
         instrumento = diag.Instrumento(self.ruta)
         b1, b2 = self._backups()
-        with diag.hoy_en(D2), b1, b2:
+        with hoy_en(D2), b1, b2:
             for modulo in MODULOS_DASHBOARD:
                 patcher = patch.object(modulo, "conectar", instrumento)
                 patcher.start()
@@ -290,7 +327,7 @@ class SeguridadSqliteTest(Base):
     def test_dashboard_con_autorizador_estricto_y_cierre_de_conexiones(self):
         estricto = Estricto(self.ruta)
         b1, b2 = self._backups()
-        with diag.hoy_en(D2), b1, b2:
+        with hoy_en(D2), b1, b2:
             for modulo in MODULOS_DASHBOARD:
                 patcher = patch.object(modulo, "conectar", estricto)
                 patcher.start()
@@ -315,7 +352,7 @@ class SeguridadSqliteTest(Base):
         antes = _hash(self.ruta)
         estricto = Estricto(self.ruta, "ro")
         b1, b2 = self._backups()
-        with diag.hoy_en(D2), b1, b2:
+        with hoy_en(D2), b1, b2:
             for modulo in MODULOS_DASHBOARD:
                 patcher = patch.object(modulo, "conectar", estricto)
                 patcher.start()
@@ -346,7 +383,7 @@ class ConcurrenciaTest(Base):
                     self.assertEqual(estricto.commits, 0)
                     dash = Estricto(ruta, acceso)
                     b1, b2 = self._backups()
-                    with diag.hoy_en(D2), b1, b2:
+                    with hoy_en(D2), b1, b2:
                         for modulo in MODULOS_DASHBOARD:
                             patcher = patch.object(modulo, "conectar", dash)
                             patcher.start()
@@ -442,11 +479,12 @@ class CompatibilidadEntreModulosTest(Base):
                 return ServicioService.listar(cliente_id)
 
         # servicio_mod valida la referencia con su propio date: no se le sustituye el reloj.
-        relojes = (database_real, dashboard_mod, notificacion_mod, prioridad_mod)
+        # D2 se fija en date y en datetime.now() de todos los modulos que capturan el reloj.
+        relojes = (database_real,) + MODULOS_CON_DATETIME
         resultados = []
         for ruta, nuevo in ((recalculada, False), (self.ruta, True)):
             b1, b2 = self._backups()
-            with patch.object(database_real, "DB_NAME", ruta), diag.fecha_del_sistema(D2, *relojes), b1, b2:
+            with patch.object(database_real, "DB_NAME", ruta), instante_del_sistema(D2, *relojes), b1, b2:
                 if nuevo:
                     resultados.append(_resultado(PrioridadService.obtener_recomendacion))
                 else:

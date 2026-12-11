@@ -3,6 +3,17 @@ from datetime import date, datetime, timedelta
 from database import conectar
 from services.backup_service import BackupService
 
+_TipoFechaHora = datetime  # alias fijo: isinstance no depende de que se reemplace `datetime`
+
+
+def _resolver_ahora(ahora):
+    """Instante local de la operacion: el recibido o una unica captura del reloj."""
+    if ahora is None:
+        return datetime.now()
+    if not isinstance(ahora, _TipoFechaHora):
+        raise TypeError("ahora debe ser datetime o None")
+    return ahora
+
 
 class NotificacionService:
     TIPOS = (
@@ -192,8 +203,8 @@ class NotificacionService:
         return NotificacionService._cambiar_estado(notificacion_id, "Descartada", estados=("Pendiente", "Leída"))
 
     @staticmethod
-    def resumen_dashboard():
-        hoy = date.today().isoformat()
+    def resumen_dashboard(*, ahora=None):
+        hoy = _resolver_ahora(ahora).date().isoformat()
         conn = conectar(); cur = conn.cursor()
         cur.execute("SELECT COUNT(*) FROM notificaciones WHERE prioridad='Urgente' AND estado IN ('Pendiente','Leída')")
         urgentes = cur.fetchone()[0]

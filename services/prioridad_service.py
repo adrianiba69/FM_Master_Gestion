@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import datetime
 
 from services.cliente_service import ClienteService
 from services.cobro_service import CobroService
@@ -7,6 +7,8 @@ from services.dashboard_service import DashboardService
 from services.resumen_service import ResumenService
 from services.servicio_service import ServicioService
 from services.tarea_service import TareaService
+
+_TipoFechaHora = datetime  # alias fijo: isinstance no depende de que se reemplace `datetime`
 
 
 class PrioridadService:
@@ -17,14 +19,17 @@ class PrioridadService:
         return "$ " + numero.replace(",", "X").replace(".", ",").replace("X", ".")
 
     @staticmethod
-    def obtener_recomendacion():
-        # Una unica fecha de referencia por recomendacion; no se conserva entre llamadas.
-        referencia = date.today()
-        prioridad_cliente = PrioridadService._obtener_cliente_prioritario(referencia)
+    def obtener_recomendacion(ahora=None):
+        # Un unico instante por recomendacion (el recibido o una captura del reloj); no se conserva.
+        if ahora is None:
+            ahora = datetime.now()
+        elif not isinstance(ahora, _TipoFechaHora):
+            raise TypeError("ahora debe ser datetime o None")
+        prioridad_cliente = PrioridadService._obtener_cliente_prioritario(ahora)
         if prioridad_cliente is not None:
             return prioridad_cliente
 
-        indicadores = DashboardService.obtener_indicadores(referencia) or {}
+        indicadores = DashboardService.obtener_indicadores(ahora) or {}
         agenda = indicadores.get("agenda") or {}
         seguimientos = indicadores.get("seguimientos") or {}
 
@@ -80,7 +85,8 @@ class PrioridadService:
         }
 
     @staticmethod
-    def _obtener_cliente_prioritario(referencia):
+    def _obtener_cliente_prioritario(ahora):
+        referencia = ahora.date()
         hoy = referencia.isoformat()
         mejor = None
 
@@ -117,7 +123,7 @@ class PrioridadService:
                 else:
                     motivos.append(f"Tiene {resumenes_vencidos} resumenes vencidos")
 
-            tareas_vencidas = len(TareaService.listar("Vencidas", cliente_id=cliente_id))
+            tareas_vencidas = len(TareaService.listar("Vencidas", cliente_id=cliente_id, ahora=ahora))
             if tareas_vencidas > 0:
                 puntaje += 2 + tareas_vencidas
                 if tareas_vencidas == 1:

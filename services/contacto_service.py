@@ -1,5 +1,16 @@
 from datetime import date, datetime, timedelta
 
+_TipoFechaHora = datetime  # alias fijo: isinstance no depende de que se reemplace `datetime`
+
+
+def _resolver_ahora(ahora):
+    """Instante local de la operacion: el recibido o una unica captura del reloj."""
+    if ahora is None:
+        return datetime.now()
+    if not isinstance(ahora, _TipoFechaHora):
+        raise TypeError("ahora debe ser datetime o None")
+    return ahora
+
 from database import conectar
 
 
@@ -145,8 +156,8 @@ class ContactoService:
         }
 
     @staticmethod
-    def resumen_dashboard():
-        hoy = date.today()
+    def resumen_dashboard(*, ahora=None):
+        hoy = _resolver_ahora(ahora).date()
         fin_semana = hoy + timedelta(days=6 - hoy.weekday())
         conn = conectar()
         cur = conn.cursor()

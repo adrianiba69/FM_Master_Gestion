@@ -20,7 +20,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
-from datetime import date
+from datetime import date, datetime, time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -712,7 +712,16 @@ class ConsumidoresDelEstadoTest(BaseTemporal):
         mock_backup.existe_backup_del_dia.return_value = True
         antes = _snapshot(self.ruta)
         self.assertEqual(_estados(self.ruta)[2], "Activo")
-        with hoy_en(D1), patch.object(dashboard_mod, "BackupService", mock_backup), \
+        instante_d1 = datetime.combine(D1, time(12, 0))
+
+        class AhoraFijo(datetime):
+            # Dashboard captura datetime.now() una sola vez y lo transmite a sus dependencias.
+            @classmethod
+            def now(cls, tz=None):
+                return instante_d1
+
+        with hoy_en(D1), patch.object(dashboard_mod, "datetime", AhoraFijo), \
+                patch.object(dashboard_mod, "BackupService", mock_backup), \
                 patch.object(notificacion_mod, "BackupService", mock_backup), \
                 patch.object(ServicioService, "actualizar_estados_periodo") as actualizar, \
                 patch.object(ServicioService, "recalcular_estados") as recalcular:

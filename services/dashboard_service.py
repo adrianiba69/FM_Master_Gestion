@@ -17,14 +17,19 @@ class DashboardService:
 
     @staticmethod
     def obtener_indicadores(fecha_referencia=None):
+        # Politica: None -> una unica captura del reloj local; datetime -> se usa tal cual, sin
+        # consultar el reloj; date -> fecha explicita combinada con la hora local capturada una
+        # sola vez (compatibilidad: para una referencia historica completa debe pasarse datetime).
+        # datetime se valida primero porque hereda de date.
         if fecha_referencia is None:
-            hoy = date.today()
+            ahora = datetime.now()
         elif isinstance(fecha_referencia, _TipoFechaHora):
-            hoy = fecha_referencia.date()
+            ahora = fecha_referencia
         elif isinstance(fecha_referencia, _TipoFecha):
-            hoy = fecha_referencia
+            ahora = datetime.combine(fecha_referencia, datetime.now().time())
         else:
             raise TypeError("fecha_referencia debe ser date, datetime o None")
+        hoy = ahora.date()
         inicio_mes = hoy.replace(day=1)
         if inicio_mes.month == 12:
             inicio_mes_siguiente = inicio_mes.replace(
@@ -36,10 +41,10 @@ class DashboardService:
         limite_vencimientos = hoy + timedelta(days=30)
         limite_servicios = hoy + timedelta(days=7)
         resumenes_pendientes = ResumenService.contar_clientes_pendientes(hoy)
-        agenda = TareaService.resumen_dashboard()
-        seguimientos = ContactoService.resumen_dashboard()
-        oportunidades = OportunidadService.resumen_dashboard()
-        alertas = NotificacionService.resumen_dashboard()
+        agenda = TareaService.resumen_dashboard(ahora=ahora)
+        seguimientos = ContactoService.resumen_dashboard(ahora=ahora)
+        oportunidades = OportunidadService.resumen_dashboard(ahora=ahora)
+        alertas = NotificacionService.resumen_dashboard(ahora=ahora)
 
         conn = conectar()
         cur = conn.cursor()
