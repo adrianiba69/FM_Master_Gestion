@@ -155,8 +155,13 @@ class VerificacionEstaticaTest(unittest.TestCase):
                                 nombre = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
                                 if nombre == "actualizar_estados_periodo":
                                     encontrados.add((ruta.name, funcion.name))
-        self.assertEqual(encontrados, {("servicio_service.py", "listar"), ("servicio_service.py", "obtener"),
-                                       ("cierre_mensual_service.py", "analizar_servicios")})
+        self.assertEqual(
+            encontrados,
+            {
+                ("servicio_service.py", "listar"),
+                ("servicio_service.py", "obtener"),
+            },
+        )
 
     def test_ni_dashboard_ni_renovaciones_escriben_ni_referencian_el_estado_persistido(self):
         fuente = Path(dashboard_mod.__file__).read_text(encoding="utf-8")

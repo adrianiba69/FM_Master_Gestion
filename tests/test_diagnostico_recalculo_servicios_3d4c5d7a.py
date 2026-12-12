@@ -267,7 +267,6 @@ class InventarioEstaticoTest(unittest.TestCase):
         self.assertEqual(encontrados, {
             ("servicio_service.py", "listar"),
             ("servicio_service.py", "obtener"),
-            ("cierre_mensual_service.py", "analizar_servicios"),
         })
 
     def test_las_operaciones_de_escritura_y_totales_no_recalculan(self):

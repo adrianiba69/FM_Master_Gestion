@@ -34,10 +34,10 @@ class CierreMensualService:
         self.carpeta_resumenes.mkdir(parents=True, exist_ok=True)
 
     def analizar_servicios(self):
-        ServicioService.actualizar_estados_periodo(self.fecha)
         conn = conectar()
-        cur = conn.cursor()
-        cur.execute("""
+        try:
+            cur = conn.cursor()
+            cur.execute("""
             SELECT s.id,
                    COALESCE(NULLIF(c.razon_social, ''), c.nombre),
                    s.concepto, s.fecha_inicio, s.fecha_fin,
@@ -49,7 +49,16 @@ class CierreMensualService:
             WHERE s.activo=1 AND s.fecha_fin<=?
             ORDER BY s.fecha_fin, 2, s.concepto
         """, ((self.fecha + timedelta(days=7)).isoformat(),))
-        filas = cur.fetchall()
+            filas = cur.fetchall()
+        except BaseException as error:
+            try:
+                conn.close()
+            except Exception as error_cierre:
+                error.add_note(
+                    f"Ademas fallo el cierre de la conexion ({error_cierre!r}); "
+                    "no puede afirmarse que los recursos SQLite hayan sido liberados."
+                )
+            raise
         conn.close()
 
         resultado = {"vencidos": [], "hoy": [], "proximos": []}
