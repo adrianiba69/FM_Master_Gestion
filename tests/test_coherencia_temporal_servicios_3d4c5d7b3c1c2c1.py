@@ -518,6 +518,7 @@ class ControlEstaticoTest(unittest.TestCase):
             OportunidadService.resumen_dashboard: (["ahora"], (None,)),
             NotificacionService.resumen_dashboard: (["ahora"], (None,)),
             DashboardService.obtener_indicadores: (["fecha_referencia"], (None,)),
+            DashboardService.listar_proximos_vencimientos: (["dias", "ahora"], (30, None)),
             PrioridadService.obtener_recomendacion: (["ahora"], (None,)),
         }
         for metodo, (nombres, defectos) in esperado.items():
@@ -527,6 +528,10 @@ class ControlEstaticoTest(unittest.TestCase):
                 self.assertEqual(tuple(v.default for v in p.values()), defectos)
         for metodo in RESUMENES + (TareaService.listar,):
             self.assertEqual(inspect.signature(metodo).parameters["ahora"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(
+            inspect.signature(DashboardService.listar_proximos_vencimientos).parameters["ahora"].kind,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
 
     def test_los_servicios_modificados_no_consultan_el_reloj_con_date_today_ni_estado_global(self):
         for archivo in ("prioridad", "dashboard", "tarea", "contacto", "oportunidad", "notificacion"):
@@ -534,22 +539,27 @@ class ControlEstaticoTest(unittest.TestCase):
             self.assertFalse([n for n in ast.walk(arbol) if isinstance(n, ast.Global)], archivo)
         for archivo, metodos in (("tarea", ("listar", "resumen_dashboard")), ("contacto", ("resumen_dashboard",)),
                                  ("oportunidad", ("resumen_dashboard",)), ("notificacion", ("resumen_dashboard",)),
-                                 ("dashboard", ("obtener_indicadores",)), ("prioridad", ("obtener_recomendacion",
-                                                                                         "_obtener_cliente_prioritario"))):
+                                 ("dashboard", ("obtener_indicadores", "listar_proximos_vencimientos")),
+                                 ("prioridad", ("obtener_recomendacion", "_obtener_cliente_prioritario"))):
             arbol = self._arbol(f"services/{archivo}_service.py")
             for nodo in ast.walk(arbol):
                 if isinstance(nodo, ast.FunctionDef) and nodo.name in metodos:
                     textos = [ast.unparse(n) for n in ast.walk(nodo) if isinstance(n, ast.Call)]
                     self.assertNotIn("date.today()", textos, (archivo, nodo.name))
                     capturas = textos.count("datetime.now()")
-                    self.assertLessEqual(capturas, 1 if archivo != "dashboard" else 2, (archivo, nodo.name))
+                    max_capturas = 2 if (archivo, nodo.name) == ("dashboard", "obtener_indicadores") else 1
+                    self.assertLessEqual(capturas, max_capturas, (archivo, nodo.name))
                     if nodo.name == "_obtener_cliente_prioritario":
                         self.assertEqual(capturas, 0)
 
     def test_inicio_servicio_y_flujos_fiscales_sin_cambios_de_alcance(self):
         inicio = (RAIZ / "views/inicio.py").read_text(encoding="utf-8")
-        self.assertIn("obtener_indicadores()", inicio)
-        self.assertNotIn("ahora=", inicio.split("def actualizar_dashboard", 1)[1].split("def ", 1)[0])
+        dashboard = inicio.split("def actualizar_dashboard", 1)[1].split("def ", 1)[0]
+        self.assertIn("ahora = datetime.now()", dashboard)
+        self.assertIn("DashboardService.obtener_indicadores(fecha_referencia=ahora)", dashboard)
+        self.assertIn("self.actualizar_recomendacion(ahora=ahora)", dashboard)
+        self.assertIn('TareaService.listar("Hoy", ahora=ahora)', dashboard)
+        self.assertIn("DashboardService.listar_proximos_vencimientos(ahora=ahora)", dashboard)
         for archivo in ("services/dashboard_service.py", "services/prioridad_service.py", "services/tarea_service.py"):
             fuente = (RAIZ / archivo).read_text(encoding="utf-8")
             for prohibido in ("services.arca", "ARCA", "actualizar_estados_periodo", "recalcular_estados"):

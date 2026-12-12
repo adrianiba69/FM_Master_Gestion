@@ -11,6 +11,8 @@ from services.tarea_service import TareaService
 from views.crm import ContactoFormWindow
 from views.servicios import ServiciosWindow
 
+_TipoFechaHora = datetime
+
 
 class InicioFrame(ctk.CTkFrame):
     ROJO = "#C00000"
@@ -49,6 +51,7 @@ class InicioFrame(ctk.CTkFrame):
         ).grid(row=0, column=0, sticky="w")
         ctk.CTkLabel(
             encabezado,
+            # Fecha informativa al crear la interfaz; puede quedar desactualizada respecto de los indicadores.
             text=datetime.now().strftime("%d/%m/%Y"),
             font=("Arial", 13, "bold"),
             text_color="#555555",
@@ -667,8 +670,9 @@ class InicioFrame(ctk.CTkFrame):
         }
 
     def actualizar_dashboard(self):
+        ahora = datetime.now()
         try:
-            datos = DashboardService.obtener_indicadores()
+            datos = DashboardService.obtener_indicadores(fecha_referencia=ahora)
         except Exception:
             datos = {
                 "clientes_activos": 0,
@@ -752,12 +756,12 @@ class InicioFrame(ctk.CTkFrame):
                 text_color=self.ROJO if valor > 0 else "#E0E0E0",
             )
 
-        self.actualizar_recomendacion()
+        self.actualizar_recomendacion(ahora=ahora)
 
         for item in self.tabla_agenda.get_children():
             self.tabla_agenda.delete(item)
         try:
-            tareas = TareaService.listar("Hoy")
+            tareas = TareaService.listar("Hoy", ahora=ahora)
         except Exception:
             tareas = []
         for tarea in tareas:
@@ -766,7 +770,7 @@ class InicioFrame(ctk.CTkFrame):
         for item in self.tabla_vencimientos.get_children():
             self.tabla_vencimientos.delete(item)
         try:
-            vencimientos = DashboardService.listar_proximos_vencimientos()
+            vencimientos = DashboardService.listar_proximos_vencimientos(ahora=ahora)
         except Exception:
             vencimientos = []
         for resumen in vencimientos:
@@ -836,9 +840,14 @@ class InicioFrame(ctk.CTkFrame):
         clientes_frame.tabla.focus(item_objetivo)
         clientes_frame.abrir_ficha_cliente()
 
-    def actualizar_recomendacion(self):
+    def actualizar_recomendacion(self, ahora=None):
+        if ahora is None:
+            ahora = datetime.now()
+        elif not isinstance(ahora, _TipoFechaHora):
+            raise TypeError("ahora debe ser datetime o None")
+
         try:
-            recomendacion = PrioridadService.obtener_recomendacion()
+            recomendacion = PrioridadService.obtener_recomendacion(ahora=ahora)
         except Exception:
             recomendacion = {
                 "titulo": "Sistema al día",

@@ -186,8 +186,12 @@ class DashboardService:
         }
 
     @staticmethod
-    def listar_proximos_vencimientos(dias=30):
-        hoy = date.today()
+    def listar_proximos_vencimientos(dias=30, *, ahora=None):
+        if ahora is None:
+            ahora = datetime.now()
+        elif not isinstance(ahora, _TipoFechaHora):
+            raise TypeError("ahora debe ser datetime o None")
+        hoy = ahora.date()
         limite = hoy + timedelta(days=dias)
         conn = conectar()
         cur = conn.cursor()
