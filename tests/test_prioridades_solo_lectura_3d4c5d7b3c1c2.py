@@ -584,10 +584,34 @@ class ControlEstaticoTest(unittest.TestCase):
         self.assertEqual(ast.unparse(metodo.args), "fecha_referencia=None")
         self.assertFalse(self._llamadas_a_servicio(arbol))
 
-    def test_servicios_conserva_su_comportamiento_legacy_y_los_demas_su_estado_aprobado(self):
-        servicios = {n.func.attr for n in self._llamadas_a_servicio(self._arbol("views/servicios.py"))}
-        self.assertLessEqual({"listar", "obtener"}, servicios)
-        self.assertNotIn("listar_solo_lectura", servicios)
+    def test_servicios_usa_solo_lectura_y_los_demas_conservan_su_estado_aprobado(self):
+        arbol_servicios = self._arbol("views/servicios.py")
+        clase = next(n for n in arbol_servicios.body if isinstance(n, ast.ClassDef)
+                     and n.name == "ServiciosWindow")
+        metodos_consulta = [
+            metodo for metodo in clase.body if isinstance(metodo, ast.FunctionDef)
+            and metodo.name in {"cargar_servicios", "cargar_seleccion_en_formulario"}
+        ]
+        llamadas_servicios = [
+            nodo for metodo in metodos_consulta for nodo in ast.walk(metodo)
+            if isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Attribute)
+            and isinstance(nodo.func.value, ast.Name) and nodo.func.value.id == "ServicioService"
+        ]
+        servicios = {n.func.attr for n in llamadas_servicios}
+        self.assertEqual(
+            servicios,
+            {"listar_solo_lectura", "total_cliente", "obtener_solo_lectura"},
+        )
+        for nombre, argumentos in (
+            ("listar_solo_lectura", ("self.cliente_id", "ahora")),
+            ("total_cliente", ("self.cliente_id", "ahora")),
+            ("obtener_solo_lectura", ("id_servicio", "ahora")),
+        ):
+            llamadas = [
+                nodo for nodo in llamadas_servicios if nodo.func.attr == nombre
+            ]
+            self.assertEqual(len(llamadas), 1)
+            self.assertEqual(tuple(ast.unparse(argumento) for argumento in llamadas[0].args), argumentos)
         ficha = {n.func.attr for n in self._llamadas_a_servicio(self._arbol("views/cliente_ficha.py"))}
         self.assertEqual(ficha, {"listar_solo_lectura"})
         informes = {n.func.attr for n in self._llamadas_a_servicio(self._arbol("services/informes_service.py"))}

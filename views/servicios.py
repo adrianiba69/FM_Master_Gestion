@@ -311,11 +311,12 @@ class ServiciosWindow(ctk.CTkToplevel):
         self.boton_cerrar.grid(row=0, column=6, sticky="e")
 
     def cargar_servicios(self, seleccionar_id=None):
+        ahora = datetime.now()
         for item in self.tabla.get_children():
             self.tabla.delete(item)
 
         item_seleccionado = None
-        for servicio in ServicioService.listar(self.cliente_id):
+        for servicio in ServicioService.listar_solo_lectura(self.cliente_id, ahora):
             estado_periodo = servicio[12] or "Activo"
             item = self.tabla.insert(
                 "",
@@ -343,7 +344,7 @@ class ServiciosWindow(ctk.CTkToplevel):
             self.tabla.focus(item_seleccionado)
             self.tabla.see(item_seleccionado)
 
-        total_cliente = ServicioService.total_cliente(self.cliente_id)
+        total_cliente = ServicioService.total_cliente(self.cliente_id, ahora)
         self.total_label.configure(
             text=f"Total activo: {self.formatear_moneda(total_cliente)}"
         )
@@ -421,7 +422,8 @@ class ServiciosWindow(ctk.CTkToplevel):
         id_servicio = self.obtener_id_seleccionado()
         if id_servicio is None:
             return
-        fila = ServicioService.obtener(id_servicio)
+        ahora = datetime.now()
+        fila = ServicioService.obtener_solo_lectura(id_servicio, ahora)
         if fila is None:
             self.cargar_servicios()
             return

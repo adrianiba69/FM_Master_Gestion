@@ -472,12 +472,37 @@ class ControlEstaticoTest(unittest.TestCase):
         self.assertEqual(huella, HASH_FLUJOS_FISCALES)
         self.assertIn("self.cargar_cliente(self.obtener_datos_cliente(resumen.cliente_id))", fuente)  # pendiente
 
-    def test_prioridades_y_servicios_conservan_sus_consultas_anteriores(self):
+    def test_prioridades_y_servicios_usan_consultas_solo_lectura(self):
         prioridad = self._llamadas_a_servicio(self._arbol("services/prioridad_service.py"))
         self.assertEqual(set(prioridad), {"listar_solo_lectura"})
-        servicios = self._llamadas_a_servicio(self._arbol("views/servicios.py"))
-        self.assertLessEqual({"listar", "obtener"}, set(servicios))
-        self.assertNotIn("listar_solo_lectura", servicios)
+        arbol = self._arbol("views/servicios.py")
+        clase = next(n for n in arbol.body if isinstance(n, ast.ClassDef)
+                     and n.name == "ServiciosWindow")
+        metodos = [
+            n for n in clase.body if isinstance(n, ast.FunctionDef)
+            and n.name in {"cargar_servicios", "cargar_seleccion_en_formulario"}
+        ]
+        servicios = {
+            n.func.attr: n for metodo in metodos for n in ast.walk(metodo)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name) and n.func.value.id == "ServicioService"
+        }
+        self.assertEqual(
+            set(servicios),
+            {"listar_solo_lectura", "total_cliente", "obtener_solo_lectura"},
+        )
+        self.assertEqual(
+            [ast.unparse(argumento) for argumento in servicios["listar_solo_lectura"].args],
+            ["self.cliente_id", "ahora"],
+        )
+        self.assertEqual(
+            [ast.unparse(argumento) for argumento in servicios["total_cliente"].args],
+            ["self.cliente_id", "ahora"],
+        )
+        self.assertEqual(
+            [ast.unparse(argumento) for argumento in servicios["obtener_solo_lectura"].args],
+            ["id_servicio", "ahora"],
+        )
 
 
 if __name__ == "__main__":
