@@ -286,8 +286,14 @@ class ServicioService:
 
     @staticmethod
     def guardar(servicio):
-        inicio = ServicioService._fecha(servicio.fecha_inicio or date.today())
+        referencia = date.today()
+        inicio = ServicioService._fecha(servicio.fecha_inicio or referencia)
         fin = ServicioService._fecha(servicio.fecha_fin) if str(servicio.fecha_fin or "").strip() else ServicioService.sumar_un_mes(inicio)
+        renovable = 1 if servicio.renovable else 0
+        if fin < referencia:
+            estado = "Vencido" if renovable == 1 else "Finalizado"
+        else:
+            estado = "Activo"
         conn = conectar()
         cur = conn.cursor()
         cur.execute("""
@@ -300,7 +306,7 @@ class ServicioService:
             servicio.cliente_id, servicio.concepto, servicio.descripcion,
             servicio.cantidad, servicio.importe, servicio.descuento,
             servicio.activo, inicio.isoformat(), fin.isoformat(),
-            1 if servicio.renovable else 0, "Activo",
+            renovable, estado,
         ))
         servicio_id = cur.lastrowid
         conn.commit()

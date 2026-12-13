@@ -1048,7 +1048,7 @@ class OperacionesComercialesTest(BaseSQLiteServiciosTest):
                 "SELECT estado_periodo, renovable, fecha_fin FROM servicios "
                 "WHERE concepto='Guardado expirado'"
             ).fetchone()
-        self.assertEqual(persistido, ("Activo", 1, "2020-02-01"))
+        self.assertEqual(persistido, ("Vencido", 1, "2020-02-01"))
         fila = next(
             datos["values"] for datos in ventana.tabla.filas.values()
             if datos["values"][1] == "Guardado expirado"
@@ -1064,7 +1064,7 @@ class OperacionesComercialesTest(BaseSQLiteServiciosTest):
             persistido = conexion.execute(
                 "SELECT estado_periodo, renovable FROM servicios WHERE concepto='Guardado expirado'"
             ).fetchone()
-        self.assertEqual(persistido, ("Activo", 0))
+        self.assertEqual(persistido, ("Finalizado", 0))
         fila = next(
             datos["values"] for datos in ventana.tabla.filas.values()
             if datos["values"][1] == "Guardado expirado"

@@ -422,7 +422,7 @@ class IntegracionConLaFichaTest(FichaBase):
         nuevo = Servicio(cliente_id=1, concepto="Alta vencida", descripcion="", cantidad=1, importe=10.0,
                          descuento=0.0, activo=1, fecha_inicio="2025-01-01", fecha_fin="2025-02-01", renovable=1)
         id_nuevo = operar(lambda: ServicioService.guardar(nuevo))
-        self.assertEqual(self._estados()[id_nuevo], "Activo")  # persistido sin evaluar
+        self.assertEqual(self._estados()[id_nuevo], "Vencido")
         pasos = (
             lambda: None,
             lambda: ServicioService.renovar_periodos([2]),
@@ -433,8 +433,8 @@ class IntegracionConLaFichaTest(FichaBase):
             nueva = _ui(self._nueva(self.ruta, D2, 1))
             self.assertEqual(_firma(nueva), _firma(_ui(self._legacy(D2, 1))))
         estados = {s["servicio"]: s["estado"] for s in nueva["datos"]["servicios_activos"]}
-        self.assertEqual(estados["Alta vencida"], "Vencido")  # proyectado aunque lo persistido diga Activo
-        self.assertEqual(self._estados()[id_nuevo], "Activo")
+        self.assertEqual(estados["Alta vencida"], "Vencido")
+        self.assertEqual(self._estados()[id_nuevo], "Vencido")
 
 
 class ControlEstaticoTest(unittest.TestCase):

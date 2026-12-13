@@ -641,7 +641,7 @@ class ServicioServiceEscriturasImplicitasTest(BaseTemporal):
                 descuento=0.0, activo=1, fecha_inicio="2025-01-01", fecha_fin="2025-02-01", renovable=1,
             )
             id_ = ServicioService.guardar(nuevo)
-            self.assertEqual(_estados(self.ruta)[id_], "Activo")  # guardar fija 'Activo' sin evaluar
+            self.assertEqual(_estados(self.ruta)[id_], "Vencido")
             nuevo.id = id_
             ServicioService.actualizar(nuevo)
             self.assertEqual(_estados(self.ruta)[id_], "Vencido")  # actualizar evalua con date.today()
