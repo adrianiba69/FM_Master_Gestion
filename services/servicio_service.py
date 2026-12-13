@@ -315,9 +315,9 @@ class ServicioService:
 
     @staticmethod
     def actualizar(servicio):
-        inicio = ServicioService._fecha(servicio.fecha_inicio or date.today())
-        fin = ServicioService._fecha(servicio.fecha_fin) if str(servicio.fecha_fin or "").strip() else ServicioService.sumar_un_mes(inicio)
         referencia = date.today()
+        inicio = ServicioService._fecha(servicio.fecha_inicio or referencia)
+        fin = ServicioService._fecha(servicio.fecha_fin) if str(servicio.fecha_fin or "").strip() else ServicioService.sumar_un_mes(inicio)
         if fin < referencia:
             estado = "Vencido" if servicio.renovable else "Finalizado"
         else:
@@ -426,6 +426,8 @@ class ServicioService:
     def renovar_periodos(servicio_ids):
         ids = list(dict.fromkeys(int(servicio_id) for servicio_id in servicio_ids))
         resultado = {"renovados": [], "omitidos": 0, "errores": []}
+        # Tandas vacias o sin elegibles tambien fijan fecha; IDs invalidos fallan antes.
+        referencia = date.today()
         conn = conectar()
         cur = conn.cursor()
         try:
@@ -447,7 +449,7 @@ class ServicioService:
 
                 inicio_nuevo = ServicioService._fecha(fila[9])
                 fin_nuevo = ServicioService.sumar_un_mes(inicio_nuevo)
-                estado = "Activo" if fin_nuevo >= date.today() else "Vencido"
+                estado = "Activo" if fin_nuevo >= referencia else "Vencido"
                 fecha_renovacion = datetime.now().isoformat(timespec="seconds")
                 cur.execute("""
                     INSERT INTO servicio_renovaciones(
