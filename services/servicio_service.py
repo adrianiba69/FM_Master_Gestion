@@ -3,13 +3,244 @@ import logging
 import re
 import sqlite3
 import threading
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from enum import Enum
 
 from database import conectar
 
 
 class ConfirmacionIncierta(RuntimeError):
     """El commit fallo: no se puede afirmar si los cambios quedaron o no persistidos."""
+
+
+class EstadoConfirmacion(str, Enum):
+    NO_INICIADA = "NO_INICIADA"
+    REVERTIDA = "REVERTIDA"
+    CONFIRMADA = "CONFIRMADA"
+    INCIERTA = "INCIERTA"
+
+
+class EstadoRecursos(str, Enum):
+    NO_APLICA = "NO_APLICA"
+    LIBERADOS = "LIBERADOS"
+    NO_VERIFICADOS = "NO_VERIFICADOS"
+
+
+class EstadoRollback(str, Enum):
+    NO_REALIZADO = "No realizado"
+    CONFIRMADO = "Confirmado"
+    NO_VERIFICADO = "No verificado"
+
+
+@dataclass(frozen=True)
+class _BloqueoRenovaciones:
+    operacion: str
+    fase: str
+    confirmacion: EstadoConfirmacion
+    rollback: EstadoRollback
+    recursos: EstadoRecursos
+    motivo: str
+    tipo_causa: str = ""
+    mensaje_causa: str = ""
+    token: int = 0
+
+
+class ErrorTransaccionalRenovacion(RuntimeError):
+    def __init__(
+        self, mensaje, *, operacion, fase, confirmacion, rollback, recursos,
+        causa_original=None, resultado_legado=None,
+    ):
+        super().__init__(mensaje)
+        self.operacion = operacion
+        self.fase = fase
+        self.estado_confirmacion = confirmacion
+        self.estado_rollback = rollback
+        self.estado_recursos = recursos
+        self.causa_original = causa_original
+        self.resultado_legado = resultado_legado
+
+
+class RenovacionInciertaError(ErrorTransaccionalRenovacion):
+    """La renovación no puede declararse confirmada ni revertida."""
+
+
+class RenovacionConfirmadaRecursosError(ErrorTransaccionalRenovacion):
+    """La renovación se confirmó, pero no se verificó la liberación de recursos."""
+
+
+class RenovacionConfirmadaNoEntregadaError(ErrorTransaccionalRenovacion):
+    """La renovación se confirmó, pero su resultado no pudo entregarse al consumidor."""
+
+
+class RenovacionesBloqueadasError(ErrorTransaccionalRenovacion):
+    """No se inicia otra renovación mientras exista una operación sin resolver."""
+
+    def __init__(self, operacion, bloqueo):
+        self.operacion_bloqueante = bloqueo.operacion
+        self.motivo_bloqueo = bloqueo.motivo
+        super().__init__(
+            "Las renovaciones están bloqueadas por una operación que requiere "
+            "verificación; no vuelva a ejecutarla.",
+            operacion=operacion,
+            fase="preconexion",
+            confirmacion=bloqueo.confirmacion,
+            rollback=bloqueo.rollback,
+            recursos=bloqueo.recursos,
+        )
+
+
+_bloqueo_renovaciones_lock = threading.Lock()
+_bloqueo_renovaciones = None
+_secuencia_bloqueo_renovaciones = 0
+_reservas_renovaciones_lock = threading.Lock()
+_reservas_renovaciones = {}
+_ejecucion_renovaciones_lock = threading.Lock()
+
+
+class RenovacionConcurrenteError(RuntimeError):
+    """Existe otra renovación ejecutándose; no se inició una operación nueva."""
+
+
+def _adquirir_exclusion_renovaciones():
+    return _ejecucion_renovaciones_lock.acquire(blocking=False)
+
+
+def _liberar_exclusion_renovaciones():
+    _ejecucion_renovaciones_lock.release()
+
+
+def _obtener_bloqueo_renovaciones():
+    with _bloqueo_renovaciones_lock:
+        return _bloqueo_renovaciones
+
+
+def _establecer_bloqueo_renovaciones(
+    operacion, fase, confirmacion, rollback, recursos, motivo,
+    causa=None, token=0,
+):
+    global _bloqueo_renovaciones
+    bloqueo = _BloqueoRenovaciones(
+        operacion=operacion,
+        fase=fase,
+        confirmacion=confirmacion,
+        rollback=rollback,
+        recursos=recursos,
+        motivo=motivo,
+        tipo_causa=type(causa).__name__ if causa is not None else "",
+        mensaje_causa=str(causa)[:240] if causa is not None else "",
+        token=token,
+    )
+    with _bloqueo_renovaciones_lock:
+        if _bloqueo_renovaciones is None:
+            _bloqueo_renovaciones = bloqueo
+        else:
+            bloqueo = _bloqueo_renovaciones
+    return bloqueo
+
+
+def _limpiar_reserva_renovaciones(token):
+    with _reservas_renovaciones_lock:
+        _reservas_renovaciones.pop(token, None)
+
+
+def _establecer_reserva_renovaciones(
+    token, fase, confirmacion, rollback, recursos, motivo,
+):
+    reserva = _BloqueoRenovaciones(
+        operacion="renovar_periodos",
+        fase=fase,
+        confirmacion=confirmacion,
+        rollback=rollback,
+        recursos=recursos,
+        motivo=motivo,
+        token=token,
+    )
+    with _reservas_renovaciones_lock:
+        _reservas_renovaciones.setdefault(token, reserva)
+
+
+def _nueva_reserva_renovaciones():
+    global _secuencia_bloqueo_renovaciones
+    with _bloqueo_renovaciones_lock:
+        _secuencia_bloqueo_renovaciones += 1
+        return _secuencia_bloqueo_renovaciones
+
+
+@dataclass(frozen=True)
+class _ResultadoLimpiezaRenovacion:
+    rollback: EstadoRollback
+    recursos: EstadoRecursos
+    interrupcion: object = None
+    error: object = None
+
+
+def _limpiar_transaccion_renovacion(conn, cursor, revertir):
+    """Limpia en rondas acotadas sin usar rollback después de iniciar el commit."""
+    rollback = EstadoRollback.NO_REALIZADO
+    interrupcion = None
+    error_limpieza = None
+    cerrada = None
+    cursor_cerrado = cursor is None
+    registro = logging.getLogger(__name__)
+
+    for _ in range(_INTENTOS_LIBERACION):
+        if cursor is not None and cursor_cerrado is not True:
+            try:
+                cursor.close()
+            except BaseException as error:
+                error_limpieza = error_limpieza or error
+                if isinstance(error, Exception):
+                    registro.warning(
+                        "Fallo al cerrar el cursor comercial: %s", type(error).__name__
+                    )
+                else:
+                    interrupcion = interrupcion or error
+            cursor_cerrado = _cursor_cerrado(cursor)
+
+        if revertir and rollback is not EstadoRollback.CONFIRMADO:
+            rollback = EstadoRollback.NO_VERIFICADO
+            try:
+                conn.rollback()
+            except BaseException as error:
+                error_limpieza = error_limpieza or error
+                if isinstance(error, Exception):
+                    registro.warning(
+                        "Rollback comercial no verificado: %s", type(error).__name__
+                    )
+                else:
+                    interrupcion = interrupcion or error
+            else:
+                rollback = EstadoRollback.CONFIRMADO
+
+        try:
+            conn.close()
+        except BaseException as error:
+            error_limpieza = error_limpieza or error
+            if isinstance(error, Exception):
+                registro.warning(
+                    "Fallo al cerrar la conexión comercial: %s", type(error).__name__
+                )
+            else:
+                interrupcion = interrupcion or error
+
+        cerrada = _conexion_cerrada(conn)
+        if cerrada is True and cursor_cerrado is True:
+            break
+
+    recursos = (
+        EstadoRecursos.LIBERADOS
+        if cerrada is True and cursor_cerrado is True
+        else EstadoRecursos.NO_VERIFICADOS
+    )
+    cursor = None
+    conn = None
+    return _ResultadoLimpiezaRenovacion(
+        rollback=rollback,
+        recursos=recursos,
+        interrupcion=interrupcion,
+        error=error_limpieza,
+    )
 
 
 class SenalRecalculo:
@@ -49,6 +280,19 @@ def _conexion_cerrada(conn):
     """True solo con evidencia: una conexion cerrada rechaza el acceso con ProgrammingError."""
     try:
         conn.in_transaction
+    except sqlite3.ProgrammingError:
+        return True
+    except Exception:
+        return None
+    return False
+
+
+def _cursor_cerrado(cursor):
+    """True cuando un cursor cerrado rechaza fetchone; False si sigue operativo."""
+    if cursor is None:
+        return True
+    try:
+        cursor.fetchone()
     except sqlite3.ProgrammingError:
         return True
     except Exception:
@@ -424,68 +668,267 @@ class ServicioService:
 
     @staticmethod
     def renovar_periodos(servicio_ids):
-        ids = list(dict.fromkeys(int(servicio_id) for servicio_id in servicio_ids))
-        resultado = {"renovados": [], "omitidos": 0, "errores": []}
-        # Tandas vacias o sin elegibles tambien fijan fecha; IDs invalidos fallan antes.
-        referencia = date.today()
-        conn = conectar()
-        cur = conn.cursor()
+        if not _adquirir_exclusion_renovaciones():
+            raise RenovacionConcurrenteError(
+                "Existe otra renovación en ejecución; no se inició una operación nueva."
+            )
         try:
-            for servicio_id in ids:
-                cur.execute("""
-                    SELECT
-                        id, cliente_id, concepto, descripcion, cantidad,
-                        importe, descuento, activo, fecha_inicio, fecha_fin,
-                        renovable
-                    FROM servicios WHERE id=?
-                """, (servicio_id,))
-                fila = cur.fetchone()
-                if fila is None:
-                    resultado["errores"].append(f"Servicio {servicio_id}: no encontrado.")
-                    continue
-                if not fila[7] or not fila[10]:
-                    resultado["omitidos"] += 1
-                    continue
+            ids = list(dict.fromkeys(int(servicio_id) for servicio_id in servicio_ids))
+            bloqueo = _obtener_bloqueo_renovaciones()
+            if bloqueo is not None:
+                raise RenovacionesBloqueadasError("renovar_periodos", bloqueo)
 
-                inicio_nuevo = ServicioService._fecha(fila[9])
-                fin_nuevo = ServicioService.sumar_un_mes(inicio_nuevo)
-                estado = "Activo" if fin_nuevo >= referencia else "Vencido"
-                fecha_renovacion = datetime.now().isoformat(timespec="seconds")
-                cur.execute("""
-                    INSERT INTO servicio_renovaciones(
-                        servicio_id, cliente_id, fecha_renovacion,
-                        fecha_inicio_anterior, fecha_fin_anterior,
-                        fecha_inicio_nueva, fecha_fin_nueva,
-                        concepto, descripcion, cantidad, importe, descuento
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-                """, (
-                    fila[0], fila[1], fecha_renovacion, fila[8], fila[9],
-                    inicio_nuevo.isoformat(), fin_nuevo.isoformat(), fila[2],
-                    fila[3], fila[4], fila[5], fila[6],
-                ))
-                renovacion_id = cur.lastrowid
-                cur.execute("""
-                    UPDATE servicios
-                    SET fecha_inicio=?, fecha_fin=?, estado_periodo=?
-                    WHERE id=?
-                """, (
-                    inicio_nuevo.isoformat(), fin_nuevo.isoformat(),
-                    estado, servicio_id,
-                ))
-                resultado["renovados"].append({
-                    "renovacion_id": renovacion_id,
-                    "servicio_id": servicio_id,
-                    "cliente_id": fila[1],
-                    "fecha_inicio_nueva": inicio_nuevo.isoformat(),
-                    "fecha_fin_nueva": fin_nuevo.isoformat(),
-                })
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+            resultado = {"renovados": [], "omitidos": 0, "errores": []}
+            referencia = date.today()
+            conn = None
+            cur = None
+            fase = "conexion"
+            escritura_iniciada = False
+            commit_intentado = False
+            confirmacion = EstadoConfirmacion.NO_INICIADA
+            estado_rollback = EstadoRollback.NO_REALIZADO
+            estado_recursos = EstadoRecursos.NO_APLICA
+            error_original = None
+            traza_original = None
+            token_reserva = None
+            limpieza = None
+
+            try:
+                conn = conectar()
+                estado_recursos = EstadoRecursos.NO_VERIFICADOS
+                fase = "cursor"
+                cur = conn.cursor()
+                for servicio_id in ids:
+                    fase = "consulta"
+                    cur.execute("""
+                        SELECT
+                            id, cliente_id, concepto, descripcion, cantidad,
+                            importe, descuento, activo, fecha_inicio, fecha_fin,
+                            renovable
+                        FROM servicios WHERE id=?
+                    """, (servicio_id,))
+                    fila = cur.fetchone()
+                    if fila is None:
+                        resultado["errores"].append(f"Servicio {servicio_id}: no encontrado.")
+                        continue
+                    if not fila[7] or not fila[10]:
+                        resultado["omitidos"] += 1
+                        continue
+
+                    inicio_nuevo = ServicioService._fecha(fila[9])
+                    fin_nuevo = ServicioService.sumar_un_mes(inicio_nuevo)
+                    estado = "Activo" if fin_nuevo >= referencia else "Vencido"
+                    fecha_renovacion = datetime.now().isoformat(timespec="seconds")
+                    escritura_iniciada = True
+                    fase = "insertar_historial"
+                    cur.execute("""
+                        INSERT INTO servicio_renovaciones(
+                            servicio_id, cliente_id, fecha_renovacion,
+                            fecha_inicio_anterior, fecha_fin_anterior,
+                            fecha_inicio_nueva, fecha_fin_nueva,
+                            concepto, descripcion, cantidad, importe, descuento
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, (
+                        fila[0], fila[1], fecha_renovacion, fila[8], fila[9],
+                        inicio_nuevo.isoformat(), fin_nuevo.isoformat(), fila[2],
+                        fila[3], fila[4], fila[5], fila[6],
+                    ))
+                    renovacion_id = cur.lastrowid
+                    fase = "actualizar_servicio"
+                    cur.execute("""
+                        UPDATE servicios
+                        SET fecha_inicio=?, fecha_fin=?, estado_periodo=?
+                        WHERE id=?
+                    """, (
+                        inicio_nuevo.isoformat(), fin_nuevo.isoformat(),
+                        estado, servicio_id,
+                    ))
+                    resultado["renovados"].append({
+                        "renovacion_id": renovacion_id,
+                        "servicio_id": servicio_id,
+                        "cliente_id": fila[1],
+                        "fecha_inicio_nueva": inicio_nuevo.isoformat(),
+                        "fecha_fin_nueva": fin_nuevo.isoformat(),
+                    })
+
+                fase = "commit"
+                commit_intentado = True
+                token_reserva = _nueva_reserva_renovaciones()
+                _establecer_reserva_renovaciones(
+                    token_reserva,
+                    fase,
+                    EstadoConfirmacion.INCIERTA,
+                    estado_rollback,
+                    EstadoRecursos.NO_VERIFICADOS,
+                    "commit_en_curso",
+                )
+                conn.commit()
+                confirmacion = EstadoConfirmacion.CONFIRMADA
+                fase = "cierre"
+                _establecer_reserva_renovaciones(
+                    token_reserva,
+                    fase,
+                    confirmacion,
+                    estado_rollback,
+                    EstadoRecursos.NO_VERIFICADOS,
+                    "confirmada_pendiente_de_entrega",
+                )
+            except BaseException as error:
+                error_original = error
+                traza_original = error.__traceback__
+            finally:
+                if conn is not None:
+                    revertir = (
+                        error_original is not None
+                        and escritura_iniciada
+                        and not commit_intentado
+                    )
+                    limpieza = _limpiar_transaccion_renovacion(conn, cur, revertir)
+                    estado_rollback = limpieza.rollback
+                    estado_recursos = limpieza.recursos
+                cur = None
+                conn = None
+
+            if error_original is not None:
+                if commit_intentado:
+                    if confirmacion is not EstadoConfirmacion.CONFIRMADA:
+                        confirmacion = EstadoConfirmacion.INCIERTA
+                elif escritura_iniciada:
+                    confirmacion = (
+                        EstadoConfirmacion.REVERTIDA
+                        if estado_rollback is EstadoRollback.CONFIRMADO
+                        else EstadoConfirmacion.INCIERTA
+                    )
+                else:
+                    confirmacion = EstadoConfirmacion.NO_INICIADA
+
+                necesita_bloqueo = (
+                    confirmacion is EstadoConfirmacion.INCIERTA
+                    or estado_recursos is EstadoRecursos.NO_VERIFICADOS
+                    or (
+                        not isinstance(error_original, Exception)
+                        and confirmacion is EstadoConfirmacion.CONFIRMADA
+                    )
+                )
+                if necesita_bloqueo:
+                    _establecer_bloqueo_renovaciones(
+                        "renovar_periodos",
+                        fase,
+                        confirmacion,
+                        estado_rollback,
+                        estado_recursos,
+                        "resultado_requiere_verificacion",
+                        causa=error_original,
+                    )
+                elif token_reserva is not None:
+                    _limpiar_reserva_renovaciones(token_reserva)
+
+                if not isinstance(error_original, Exception):
+                    raise error_original.with_traceback(traza_original)
+
+                causa = error_original
+                if limpieza is not None and limpieza.interrupcion is not None:
+                    causa = limpieza.interrupcion
+                    if confirmacion is not EstadoConfirmacion.CONFIRMADA:
+                        raise causa from error_original
+                    _establecer_bloqueo_renovaciones(
+                        "renovar_periodos",
+                        fase,
+                        confirmacion,
+                        estado_rollback,
+                        estado_recursos,
+                        "interrupcion_tras_confirmacion",
+                        causa=causa,
+                    )
+                    raise causa from error_original
+
+                if confirmacion is EstadoConfirmacion.INCIERTA:
+                    error = RenovacionInciertaError(
+                        "La renovación tiene confirmación incierta; no vuelva a ejecutarla.",
+                        operacion="renovar_periodos",
+                        fase=fase,
+                        confirmacion=confirmacion,
+                        rollback=estado_rollback,
+                        recursos=estado_recursos,
+                        causa_original=error_original,
+                    )
+                    raise error from error_original
+
+                if confirmacion is EstadoConfirmacion.CONFIRMADA:
+                    error = RenovacionConfirmadaNoEntregadaError(
+                        "La renovación se confirmó, pero su resultado no pudo entregarse; "
+                        "no vuelva a ejecutarla.",
+                        operacion="renovar_periodos",
+                        fase=fase,
+                        confirmacion=confirmacion,
+                        rollback=estado_rollback,
+                        recursos=estado_recursos,
+                        causa_original=error_original,
+                        resultado_legado=resultado,
+                    )
+                    raise error from error_original
+
+                if estado_recursos is EstadoRecursos.NO_VERIFICADOS:
+                    error = ErrorTransaccionalRenovacion(
+                        "No se verificó la liberación de recursos de la renovación.",
+                        operacion="renovar_periodos",
+                        fase=fase,
+                        confirmacion=confirmacion,
+                        rollback=estado_rollback,
+                        recursos=estado_recursos,
+                        causa_original=error_original,
+                    )
+                    raise error from error_original
+
+                if limpieza is not None and limpieza.interrupcion is not None:
+                    raise limpieza.interrupcion from error_original
+                raise error_original.with_traceback(traza_original)
+
+            if limpieza is not None and limpieza.interrupcion is not None:
+                _establecer_bloqueo_renovaciones(
+                    "renovar_periodos",
+                    "cierre",
+                    confirmacion,
+                    estado_rollback,
+                    estado_recursos,
+                    "interrupcion_tras_confirmacion",
+                    causa=limpieza.interrupcion,
+                )
+                raise limpieza.interrupcion
+
+            if estado_recursos is EstadoRecursos.NO_VERIFICADOS:
+                causa = (
+                    limpieza.error
+                    if limpieza is not None and limpieza.error is not None
+                    else RuntimeError("No se pudo verificar el cierre de la conexión.")
+                )
+                _establecer_bloqueo_renovaciones(
+                    "renovar_periodos",
+                    "cierre",
+                    confirmacion,
+                    estado_rollback,
+                    estado_recursos,
+                    "recursos_no_verificados",
+                    causa=causa,
+                )
+                error = RenovacionConfirmadaRecursosError(
+                    "La renovación se confirmó, pero no se verificó el cierre de la conexión; "
+                    "no vuelva a ejecutarla.",
+                    operacion="renovar_periodos",
+                    fase="cierre",
+                    confirmacion=confirmacion,
+                    rollback=estado_rollback,
+                    recursos=estado_recursos,
+                    causa_original=causa,
+                    resultado_legado=resultado,
+                )
+                raise error from causa
+
+            if token_reserva is not None:
+                _limpiar_reserva_renovaciones(token_reserva)
+            return resultado
         finally:
-            conn.close()
-        return resultado
+            _liberar_exclusion_renovaciones()
 
     @staticmethod
     def _fin_de_mes(fecha):
