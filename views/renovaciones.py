@@ -1,11 +1,150 @@
 from datetime import datetime
-from tkinter import messagebox, ttk
+from tkinter import TclError, messagebox, ttk
 
 import customtkinter as ctk
 
 from pdf.resumen_pdf import ResumenPDF
 from services.resumen_service import ResumenService
-from services.servicio_service import ServicioService
+from services.servicio_service import (
+    ErrorTransaccionalRenovacion,
+    EstadoConfirmacion,
+    EstadoRecursos,
+    RenovacionConcurrenteError,
+    RenovacionConfirmadaNoEntregadaError,
+    RenovacionConfirmadaRecursosError,
+    RenovacionInciertaError,
+    RenovacionesBloqueadasError,
+    ServicioService,
+)
+
+_MSG_INCIERTA = (
+    "No se pudo determinar si la renovación quedó confirmada. No repita la "
+    "operación. Se requiere una verificación antes de continuar."
+)
+_MSG_CONFIRMADA_RECURSOS = (
+    "La renovación quedó confirmada, pero no se pudo verificar la liberación de "
+    "los recursos. No vuelva a realizarla. Se requiere una verificación."
+)
+_MSG_CONFIRMADA_NO_ENTREGADA = (
+    "La renovación quedó confirmada, aunque no pudo completarse la entrega de su "
+    "resultado. No repita la operación."
+)
+_MSG_BLOQUEADA = (
+    "Existe una operación anterior pendiente de verificación. La nueva solicitud "
+    "no se ejecutó."
+)
+_MSG_CONCURRENTE = (
+    "Existe otra renovación en curso. La nueva solicitud no se ejecutó."
+)
+_MSG_ORDINARIA = "La renovación no pudo completarse."
+_MSG_ACCION_BLOQUEADA = (
+    "La renovación está inhabilitada hasta que se verifique la operación "
+    "anterior. La nueva solicitud no se ejecutó."
+)
+_MSG_RESUMENES_BLOQUEADOS = (
+    "La generación de resúmenes está inhabilitada hasta que se verifique la "
+    "renovación pendiente. Las renovaciones confirmadas se conservan."
+)
+_MSG_LISTA_NO_ACTUALIZADA = "No se pudo actualizar la lista de servicios."
+_ESTADOS_CONFIRMACION = {
+    EstadoConfirmacion.NO_INICIADA: "La renovación no se inició.",
+    EstadoConfirmacion.REVERTIDA: "La renovación fue revertida.",
+    EstadoConfirmacion.CONFIRMADA: "La renovación quedó confirmada.",
+    EstadoConfirmacion.INCIERTA: (
+        "No se pudo determinar si la renovación quedó confirmada. No repita la operación."
+    ),
+}
+
+
+def _configurar_boton(boton, estado):
+    if boton is None:
+        return
+    try:
+        boton.configure(state=estado)
+    except TclError:
+        pass
+
+
+def _limpiar_seleccion_local(frame):
+    """Descarta la selección sin consultar la base de datos."""
+    frame.seleccionados.clear()
+    deseleccionar = getattr(frame, "deseleccionar_todos", None)
+    if callable(deseleccionar):
+        try:
+            deseleccionar()
+        except Exception:
+            pass
+
+
+def _mensaje_recursos_no_verificados(error):
+    confirmacion = _ESTADOS_CONFIRMACION.get(
+        getattr(error, "estado_confirmacion", None),
+        "No se pudo establecer el estado de la renovación.",
+    )
+    return (
+        f"{confirmacion}\nNo se pudo verificar la liberación de los recursos. "
+        "Se requiere una verificación."
+    )
+
+
+def _resumen_confirmado(resultado):
+    return (
+        f"Renovados: {len(resultado.get('renovados', []))}\n"
+        f"Omitidos: {resultado.get('omitidos', 0)}\n"
+        f"Errores: {len(resultado.get('errores', []))}"
+    )
+
+
+def _recargar_servicios(frame):
+    try:
+        frame.cargar_servicios()
+    except Exception:
+        _limpiar_seleccion_local(frame)
+        return False
+    return True
+
+
+def _tratar_error_renovacion(frame, error):
+    """Informa una renovación fallida sin reintentar ni desbloquear."""
+    if isinstance(error, RenovacionConcurrenteError):
+        messagebox.showwarning("Renovaciones", _MSG_CONCURRENTE, parent=frame)
+        return
+    if not isinstance(error, ErrorTransaccionalRenovacion):
+        messagebox.showerror("Renovaciones", _MSG_ORDINARIA, parent=frame)
+        return
+
+    frame._renovacion_bloqueada = True
+    _limpiar_seleccion_local(frame)
+    if isinstance(error, RenovacionesBloqueadasError):
+        messagebox.showwarning("Renovaciones", _MSG_BLOQUEADA, parent=frame)
+        return
+
+    confirmada = isinstance(error, (
+        RenovacionConfirmadaRecursosError, RenovacionConfirmadaNoEntregadaError,
+    ))
+    if isinstance(error, RenovacionConfirmadaRecursosError):
+        mensaje = _MSG_CONFIRMADA_RECURSOS
+    elif isinstance(error, RenovacionConfirmadaNoEntregadaError):
+        mensaje = _MSG_CONFIRMADA_NO_ENTREGADA
+    elif isinstance(error, RenovacionInciertaError):
+        mensaje = _MSG_INCIERTA
+    else:
+        mensaje = _mensaje_recursos_no_verificados(error)
+
+    if confirmada:
+        resultado = error.resultado_legado or {}
+        frame.renovaciones_ids.update(
+            renovacion["renovacion_id"]
+            for renovacion in resultado.get("renovados", [])
+            if renovacion.get("renovacion_id") is not None
+        )
+        mensaje += "\n" + _resumen_confirmado(resultado)
+        if (
+            error.estado_recursos is EstadoRecursos.LIBERADOS
+            and not _recargar_servicios(frame)
+        ):
+            mensaje += "\n" + _MSG_LISTA_NO_ACTUALIZADA
+    messagebox.showwarning("Renovaciones", mensaje, parent=frame)
 
 
 class RenovacionesFrame(ctk.CTkFrame):
@@ -184,23 +323,62 @@ class RenovacionesFrame(ctk.CTkFrame):
         )
 
     def renovar_seleccionados(self):
+        if getattr(self, "_renovacion_en_curso", False):
+            return
+        if getattr(self, "_renovacion_bloqueada", False):
+            messagebox.showwarning(
+                "Renovaciones", _MSG_ACCION_BLOQUEADA, parent=self
+            )
+            return
         if not self.seleccionados:
             messagebox.showwarning("Renovaciones", "Seleccione al menos un servicio.")
             return
-        resultado = ServicioService.renovar_periodos(sorted(self.seleccionados))
-        self.renovaciones_ids.update(
-            renovacion["renovacion_id"] for renovacion in resultado["renovados"]
-        )
-        self.cargar_servicios()
-        messagebox.showinfo(
-            "Renovaciones",
-            f"Renovados: {len(resultado['renovados'])}\n"
-            f"Omitidos: {resultado['omitidos']}\n"
-            f"Errores: {len(resultado['errores'])}",
-            parent=self,
-        )
+
+        self._renovacion_en_curso = True
+        botones = [getattr(self, "boton_renovar", None), getattr(self, "boton_generar", None)]
+        for boton in botones:
+            _configurar_boton(boton, "disabled")
+        try:
+            try:
+                resultado = ServicioService.renovar_periodos(sorted(self.seleccionados))
+            except Exception as error:
+                _tratar_error_renovacion(self, error)
+                return
+            except BaseException:
+                self._renovacion_bloqueada = True
+                _limpiar_seleccion_local(self)
+                raise
+
+            self.renovaciones_ids.update(
+                renovacion["renovacion_id"] for renovacion in resultado["renovados"]
+            )
+            # La selección se descarta antes de recargar o mostrar mensajes.
+            self.seleccionados.clear()
+            mensaje = (
+                f"Renovados: {len(resultado['renovados'])}\n"
+                f"Omitidos: {resultado['omitidos']}\n"
+                f"Errores: {len(resultado['errores'])}"
+            )
+            if not _recargar_servicios(self):
+                mensaje += "\n" + _MSG_LISTA_NO_ACTUALIZADA
+            try:
+                messagebox.showinfo("Renovaciones", mensaje, parent=self)
+            except Exception:
+                pass
+        finally:
+            self._renovacion_en_curso = False
+            estado = "disabled" if getattr(self, "_renovacion_bloqueada", False) else "normal"
+            for boton in botones:
+                _configurar_boton(boton, estado)
 
     def generar_resumenes_renovados(self):
+        if getattr(self, "_renovacion_en_curso", False):
+            return
+        if getattr(self, "_renovacion_bloqueada", False):
+            messagebox.showwarning(
+                "Resúmenes", _MSG_RESUMENES_BLOQUEADOS, parent=self
+            )
+            return
         if not self.renovaciones_ids:
             messagebox.showwarning(
                 "Resúmenes",

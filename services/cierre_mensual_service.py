@@ -16,11 +16,29 @@ from pdf.resumen_pdf import ResumenPDF
 from runtime_paths import CIERRES_DIR
 from services.backup_service import BackupService
 from services.resumen_service import ResumenService
-from services.servicio_service import ServicioService
+from services.servicio_service import (
+    ErrorTransaccionalRenovacion,
+    RenovacionConcurrenteError,
+    RenovacionConfirmadaNoEntregadaError,
+    RenovacionConfirmadaRecursosError,
+    ServicioService,
+)
+
+ESTADO_RENOVACION_NORMAL = "normal"
+ESTADO_RENOVACION_NO_COMPLETADA = "no_completada"
+ESTADO_RENOVACION_REQUIERE_VERIFICACION = "requiere_verificacion"
+ESTADO_RENOVACION_RECHAZADA_CONCURRENCIA = "rechazada_concurrencia"
+
+
+class RenovacionCierreBloqueadaError(RuntimeError):
+    """Este cierre ya tiene una renovación pendiente de verificación; no se ejecuta otra."""
 
 
 class CierreMensualService:
     """Orquesta el cierre mensual sin repetir períodos ya resumidos."""
+
+    estado_renovacion = ESTADO_RENOVACION_NORMAL
+    renovaciones_omitidas = 0
 
     def __init__(self, fecha=None):
         self.fecha = self._fecha(fecha or date.today())
@@ -116,17 +134,71 @@ class CierreMensualService:
     def renovar_servicios(self, renovar):
         if not renovar:
             return {"renovados": [], "omitidos": 0, "errores": []}
-        analisis = self.analizar_servicios()
+        if self.requiere_verificacion:
+            raise RenovacionCierreBloqueadaError(
+                "Este cierre tiene una renovación pendiente de verificación."
+            )
+        try:
+            analisis = self.analizar_servicios()
+        except Exception:
+            self.estado_renovacion = ESTADO_RENOVACION_NO_COMPLETADA
+            raise
         ids = [
             item["id"]
             for grupo in (analisis["vencidos"], analisis["hoy"])
             for item in grupo
             if item["renovable"]
         ]
-        resultado = ServicioService.renovar_periodos(ids)
+        try:
+            resultado = ServicioService.renovar_periodos(ids)
+        except RenovacionConcurrenteError:
+            self.estado_renovacion = ESTADO_RENOVACION_RECHAZADA_CONCURRENCIA
+            raise
+        except ErrorTransaccionalRenovacion as error:
+            self.estado_renovacion = ESTADO_RENOVACION_REQUIERE_VERIFICACION
+            if isinstance(error, (
+                RenovacionConfirmadaRecursosError,
+                RenovacionConfirmadaNoEntregadaError,
+            )):
+                self._conservar_resultado_confirmado(error.resultado_legado)
+            raise
+        except Exception:
+            self.estado_renovacion = ESTADO_RENOVACION_NO_COMPLETADA
+            raise
+        except BaseException:
+            self.estado_renovacion = ESTADO_RENOVACION_REQUIERE_VERIFICACION
+            raise
+        self.estado_renovacion = ESTADO_RENOVACION_NORMAL
         self.renovaciones.extend(resultado["renovados"])
         self.errores.extend(resultado["errores"])
         return resultado
+
+    @property
+    def requiere_verificacion(self):
+        return self.estado_renovacion == ESTADO_RENOVACION_REQUIERE_VERIFICACION
+
+    def _conservar_resultado_confirmado(self, resultado):
+        if not isinstance(resultado, dict):
+            return
+        conocidos = {self._clave_renovacion(item) for item in self.renovaciones}
+        for item in resultado.get("renovados", []):
+            clave = self._clave_renovacion(item)
+            if clave not in conocidos:
+                conocidos.add(clave)
+                self.renovaciones.append(item)
+        for error in resultado.get("errores", []):
+            if error not in self.errores:
+                self.errores.append(error)
+        self.renovaciones_omitidas += int(resultado.get("omitidos", 0) or 0)
+
+    @staticmethod
+    def _clave_renovacion(item):
+        if item.get("renovacion_id") is not None:
+            return ("id", item["renovacion_id"])
+        return (
+            "datos", item.get("servicio_id"),
+            item.get("fecha_inicio_nueva"), item.get("fecha_fin_nueva"),
+        )
 
     def crear_backup(self):
         ruta_original = Path(BackupService.crear_backup())

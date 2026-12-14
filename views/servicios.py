@@ -1,12 +1,133 @@
 import sqlite3
 from datetime import date, datetime
-from tkinter import messagebox, ttk
+from tkinter import TclError, messagebox, ttk
 
 import customtkinter as ctk
 
 from models.servicio import Servicio
 from database import conectar
-from services.servicio_service import ServicioService
+from services.servicio_service import (
+    ErrorTransaccionalRenovacion,
+    EstadoConfirmacion,
+    EstadoRecursos,
+    RenovacionConcurrenteError,
+    RenovacionConfirmadaNoEntregadaError,
+    RenovacionConfirmadaRecursosError,
+    RenovacionInciertaError,
+    RenovacionesBloqueadasError,
+    ServicioService,
+)
+
+_MSG_INCIERTA = (
+    "No se pudo determinar si la renovación quedó confirmada. No repita la "
+    "operación. Se requiere una verificación antes de continuar."
+)
+_MSG_CONFIRMADA_RECURSOS = (
+    "La renovación quedó confirmada, pero no se pudo verificar la liberación de "
+    "los recursos. No vuelva a realizarla. Se requiere una verificación."
+)
+_MSG_CONFIRMADA_NO_ENTREGADA = (
+    "La renovación quedó confirmada, aunque no pudo completarse la entrega de su "
+    "resultado. No repita la operación."
+)
+_MSG_BLOQUEADA = (
+    "Existe una operación anterior pendiente de verificación. La nueva solicitud "
+    "no se ejecutó."
+)
+_MSG_CONCURRENTE = (
+    "Existe otra renovación en curso. La nueva solicitud no se ejecutó."
+)
+_MSG_ORDINARIA = "La renovación no pudo completarse."
+_MSG_ACCION_BLOQUEADA = (
+    "La renovación está inhabilitada hasta que se verifique la operación "
+    "anterior. La nueva solicitud no se ejecutó."
+)
+_MSG_LISTA_NO_ACTUALIZADA = "No se pudo actualizar la lista de servicios."
+_ESTADOS_CONFIRMACION = {
+    EstadoConfirmacion.NO_INICIADA: "La renovación no se inició.",
+    EstadoConfirmacion.REVERTIDA: "La renovación fue revertida.",
+    EstadoConfirmacion.CONFIRMADA: "La renovación quedó confirmada.",
+    EstadoConfirmacion.INCIERTA: (
+        "No se pudo determinar si la renovación quedó confirmada. No repita la operación."
+    ),
+}
+
+
+def _configurar_boton(boton, estado):
+    if boton is None:
+        return
+    try:
+        boton.configure(state=estado)
+    except TclError:
+        pass
+
+
+def _leer_estado_boton(boton):
+    try:
+        return boton.cget("state")
+    except (AttributeError, TclError):
+        return "normal"
+
+
+def _mensaje_recursos_no_verificados(error):
+    confirmacion = _ESTADOS_CONFIRMACION.get(
+        getattr(error, "estado_confirmacion", None),
+        "No se pudo establecer el estado de la renovación.",
+    )
+    return (
+        f"{confirmacion}\nNo se pudo verificar la liberación de los recursos. "
+        "Se requiere una verificación."
+    )
+
+
+def _periodo_confirmado(ventana, error, id_servicio):
+    legado = getattr(error, "resultado_legado", None) or {}
+    formatear = getattr(ventana, "formatear_fecha", lambda valor: valor)
+    for renovacion in legado.get("renovados", []):
+        if renovacion.get("servicio_id") == id_servicio:
+            return (
+                f"\nNuevo periodo: {formatear(renovacion['fecha_inicio_nueva'])} "
+                f"al {formatear(renovacion['fecha_fin_nueva'])}."
+            )
+    return ""
+
+
+def _tratar_error_renovacion(ventana, error, id_servicio):
+    """Muestra el resultado de una renovación fallida sin reintentar ni desbloquear."""
+    if isinstance(error, RenovacionConcurrenteError):
+        messagebox.showwarning("Renovacion", _MSG_CONCURRENTE, parent=ventana)
+        return
+    if isinstance(error, RenovacionesBloqueadasError):
+        ventana._renovacion_bloqueada = True
+        messagebox.showwarning("Renovacion", _MSG_BLOQUEADA, parent=ventana)
+        return
+    if not isinstance(error, ErrorTransaccionalRenovacion):
+        if isinstance(error, ValueError):
+            messagebox.showerror("Renovacion", str(error), parent=ventana)
+        else:
+            messagebox.showerror("Renovacion", _MSG_ORDINARIA, parent=ventana)
+        return
+
+    ventana._renovacion_bloqueada = True
+    confirmada = isinstance(error, (
+        RenovacionConfirmadaRecursosError, RenovacionConfirmadaNoEntregadaError,
+    ))
+    if isinstance(error, RenovacionConfirmadaRecursosError):
+        mensaje = _MSG_CONFIRMADA_RECURSOS
+    elif isinstance(error, RenovacionConfirmadaNoEntregadaError):
+        mensaje = _MSG_CONFIRMADA_NO_ENTREGADA
+    elif isinstance(error, RenovacionInciertaError):
+        mensaje = _MSG_INCIERTA
+    else:
+        mensaje = _mensaje_recursos_no_verificados(error)
+    if confirmada:
+        mensaje += _periodo_confirmado(ventana, error, id_servicio)
+        if error.estado_recursos is EstadoRecursos.LIBERADOS:
+            try:
+                ventana.cargar_servicios(seleccionar_id=id_servicio)
+            except Exception:
+                mensaje += "\n" + _MSG_LISTA_NO_ACTUALIZADA
+    messagebox.showwarning("Renovacion", mensaje, parent=ventana)
 
 try:
     from services.catalogo_service import CatalogoService
@@ -382,23 +503,61 @@ class ServiciosWindow(ctk.CTkToplevel):
         )
 
     def renovar_periodo(self):
+        if getattr(self, "_renovacion_en_curso", False):
+            return
+        if getattr(self, "_renovacion_bloqueada", False):
+            messagebox.showwarning("Renovacion", _MSG_ACCION_BLOQUEADA, parent=self)
+            return
         id_servicio = self.obtener_id_seleccionado()
         if id_servicio is None:
             messagebox.showwarning("Atencion", "Seleccione un servicio para renovar.")
             return
 
+        self._renovacion_en_curso = True
+        boton = getattr(self, "boton_renovar", None)
+        estado_previo = _leer_estado_boton(boton)
+        _configurar_boton(boton, "disabled")
         try:
-            inicio, fin = ServicioService.renovar_periodo(id_servicio)
-        except ValueError as error:
-            messagebox.showerror("Renovacion", str(error), parent=self)
-            return
+            try:
+                inicio, fin = ServicioService.renovar_periodo(id_servicio)
+            except Exception as error:
+                _tratar_error_renovacion(self, error, id_servicio)
+                return
+            except BaseException:
+                self._renovacion_bloqueada = True
+                raise
 
-        self.cargar_servicios(seleccionar_id=id_servicio)
-        messagebox.showinfo(
-            "Periodo renovado",
-            f"Nuevo periodo: {self.formatear_fecha(inicio)} al {self.formatear_fecha(fin)}.",
-            parent=self,
-        )
+            periodo = (
+                f"Nuevo periodo: {self.formatear_fecha(inicio)} "
+                f"al {self.formatear_fecha(fin)}."
+            )
+            # Protección previa a cualquier recarga o mensaje susceptible de fallar.
+            self._renovacion_bloqueada = True
+            try:
+                self.cargar_servicios(seleccionar_id=id_servicio)
+            except Exception:
+                try:
+                    messagebox.showwarning(
+                        "Renovacion",
+                        f"La renovación quedó confirmada. {periodo}\n"
+                        f"{_MSG_LISTA_NO_ACTUALIZADA} No repita la operación.",
+                        parent=self,
+                    )
+                except Exception:
+                    pass
+                return
+            try:
+                messagebox.showinfo("Periodo renovado", periodo, parent=self)
+            except Exception:
+                return
+            self._renovacion_bloqueada = False
+        finally:
+            self._renovacion_en_curso = False
+            _configurar_boton(
+                boton,
+                "disabled" if getattr(self, "_renovacion_bloqueada", False)
+                else estado_previo,
+            )
 
     def eliminar_servicio_seleccionado(self):
         id_servicio = self.obtener_id_seleccionado()
@@ -442,7 +601,11 @@ class ServiciosWindow(ctk.CTkToplevel):
         self._fecha_fin_editada_manual = False
         self.activo_var.set(1 if fila[7] else 0)
         self.renovable_var.set(1 if fila[10] else 0)
-        self.boton_renovar.configure(state="normal" if fila[10] else "disabled")
+        self.boton_renovar.configure(
+            state="normal"
+            if fila[10] and not getattr(self, "_renovacion_bloqueada", False)
+            else "disabled"
+        )
 
     def limpiar_formulario(self, limpiar_seleccion=True):
         for clave in self.campos_formulario:

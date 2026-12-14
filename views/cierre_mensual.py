@@ -1,14 +1,106 @@
 from datetime import datetime
-from tkinter import messagebox, ttk
+from tkinter import TclError, messagebox, ttk
 
 import customtkinter as ctk
 
-from services.cierre_mensual_service import CierreMensualService
+from services.cierre_mensual_service import (
+    CierreMensualService,
+    RenovacionCierreBloqueadaError,
+)
+from services.servicio_service import (
+    ErrorTransaccionalRenovacion,
+    EstadoConfirmacion,
+    RenovacionConcurrenteError,
+    RenovacionConfirmadaNoEntregadaError,
+    RenovacionConfirmadaRecursosError,
+    RenovacionInciertaError,
+    RenovacionesBloqueadasError,
+)
+
+_MSG_INCIERTA = (
+    "No se pudo determinar si la renovación quedó confirmada. No repita la "
+    "operación. Se requiere una verificación antes de continuar."
+)
+_MSG_CONFIRMADA_RECURSOS = (
+    "La renovación quedó confirmada, pero no se pudo verificar la liberación de "
+    "los recursos. No vuelva a realizarla. Se requiere una verificación."
+)
+_MSG_CONFIRMADA_NO_ENTREGADA = (
+    "La renovación quedó confirmada, aunque no pudo completarse la entrega de su "
+    "resultado. No repita la operación."
+)
+_MSG_BLOQUEADA = (
+    "Existe una operación anterior pendiente de verificación. La nueva solicitud "
+    "no se ejecutó."
+)
+_MSG_CONCURRENTE = (
+    "Existe otra renovación en curso. La nueva solicitud no se ejecutó."
+)
+_MSG_ORDINARIA = "La renovación no pudo completarse."
+_MSG_CIERRE_INCOMPLETO = (
+    "El cierre quedó incompleto: no se ejecutaron el backup ni los informes. Los "
+    "resúmenes generados y las renovaciones confirmadas se conservan. No repita "
+    "la renovación desde este cierre."
+)
+_ESTADOS_CONFIRMACION = {
+    EstadoConfirmacion.NO_INICIADA: "La renovación no se inició.",
+    EstadoConfirmacion.REVERTIDA: "La renovación fue revertida.",
+    EstadoConfirmacion.CONFIRMADA: "La renovación quedó confirmada.",
+    EstadoConfirmacion.INCIERTA: (
+        "No se pudo determinar si la renovación quedó confirmada. No repita la operación."
+    ),
+}
+
+
+def _mensaje_error_transaccional(error):
+    if isinstance(error, RenovacionConcurrenteError):
+        return _MSG_CONCURRENTE
+    if isinstance(error, (RenovacionesBloqueadasError, RenovacionCierreBloqueadaError)):
+        return _MSG_BLOQUEADA
+    if isinstance(error, RenovacionConfirmadaRecursosError):
+        return _MSG_CONFIRMADA_RECURSOS
+    if isinstance(error, RenovacionConfirmadaNoEntregadaError):
+        return _MSG_CONFIRMADA_NO_ENTREGADA
+    if isinstance(error, RenovacionInciertaError):
+        return _MSG_INCIERTA
+    confirmacion = _ESTADOS_CONFIRMACION.get(
+        getattr(error, "estado_confirmacion", None),
+        "No se pudo establecer el estado de la renovación.",
+    )
+    return (
+        f"{confirmacion}\nNo se pudo verificar la liberación de los recursos. "
+        "Se requiere una verificación."
+    )
+
+
+def _configurar_boton(boton, estado):
+    if boton is None:
+        return
+    try:
+        boton.configure(state=estado)
+    except TclError:
+        pass
+
+
+def _contar(valor):
+    try:
+        return len(valor)
+    except TypeError:
+        return 0
 
 
 class CierreMensualFrame(ctk.CTkFrame):
     ROJO = "#C00000"
     NEGRO = "#1B1B1B"
+
+    _renovacion_en_curso = False
+    _renovacion_resuelta = False
+    _cierre_incompleto = False
+    _backup_iniciado = False
+    _informes_en_curso = False
+    _informes_exportados = False
+    boton_renovar_si = None
+    boton_renovar_no = None
 
     def __init__(self, master):
         super().__init__(master, fg_color="white", corner_radius=0)
@@ -218,25 +310,98 @@ class CierreMensualFrame(ctk.CTkFrame):
         self._boton_continuar(self.mostrar_paso_5)
 
     def mostrar_paso_5(self):
+        if self._cierre_incompleto:
+            self.mostrar_cierre_incompleto()
+            return
+        cerrado = self._renovacion_en_curso or self._renovacion_resuelta
+        estado = "disabled" if cerrado else "normal"
+        detalle = "Cada renovación actualizará el período y quedará registrada en el historial."
+        if self._renovacion_en_curso:
+            detalle = "Hay una renovación en curso. Espere a que finalice."
+        elif self._renovacion_resuelta:
+            detalle = "La renovación de este cierre ya fue resuelta y no puede repetirse."
         self._preparar_paso(5, "RENOVACIÓN AUTOMÁTICA", "Los servicios renovables vencidos o que vencen hoy pueden avanzar al período siguiente.")
-        marco = self._panel_centrado("¿Desea renovar automáticamente los servicios renovables?", "Cada renovación actualizará el período y quedará registrada en el historial.")
+        marco = self._panel_centrado("¿Desea renovar automáticamente los servicios renovables?", detalle)
         botones = ctk.CTkFrame(marco, fg_color="transparent")
         botones.pack(pady=(24, 0))
-        ctk.CTkButton(botones, text="Sí, renovar", width=150, height=42, fg_color=self.ROJO, command=lambda: self.procesar_renovacion(True)).pack(side="left", padx=6)
-        ctk.CTkButton(botones, text="No renovar", width=150, height=42, fg_color="#555555", command=lambda: self.procesar_renovacion(False)).pack(side="left", padx=6)
+        self.boton_renovar_si = ctk.CTkButton(botones, text="Sí, renovar", width=150, height=42, fg_color=self.ROJO, state=estado, command=lambda: self.procesar_renovacion(True))
+        self.boton_renovar_si.pack(side="left", padx=6)
+        self.boton_renovar_no = ctk.CTkButton(botones, text="No renovar", width=150, height=42, fg_color="#555555", state=estado, command=lambda: self.procesar_renovacion(False))
+        self.boton_renovar_no.pack(side="left", padx=6)
 
     def procesar_renovacion(self, renovar):
+        if self._renovacion_en_curso or self._renovacion_resuelta:
+            return
+        self._renovacion_en_curso = True
+        _configurar_boton(self.boton_renovar_si, "disabled")
+        _configurar_boton(self.boton_renovar_no, "disabled")
         try:
-            resultado = self.servicio.renovar_servicios(renovar)
-        except Exception as error:
-            self.servicio.errores.append(f"Renovación: {error}")
-            messagebox.showerror("Cierre mensual", f"No se pudieron procesar las renovaciones:\n{error}", parent=self)
-        else:
-            if renovar:
-                messagebox.showinfo("Renovaciones", f"Renovados: {len(resultado['renovados'])}\nOmitidos: {resultado['omitidos']}\nErrores: {len(resultado['errores'])}", parent=self)
-        self.mostrar_paso_6()
+            try:
+                resultado = self.servicio.renovar_servicios(renovar)
+            except Exception as error:
+                self._renovacion_resuelta = True
+                continuar = self._resolver_error_renovacion(error)
+            except BaseException:
+                self._renovacion_resuelta = True
+                self._cierre_incompleto = True
+                raise
+            else:
+                continuar = True
+                self._renovacion_resuelta = True
+                if renovar:
+                    try:
+                        messagebox.showinfo("Renovaciones", f"Renovados: {len(resultado['renovados'])}\nOmitidos: {resultado['omitidos']}\nErrores: {len(resultado['errores'])}", parent=self)
+                    except Exception:
+                        pass
+            if continuar:
+                self.mostrar_paso_6()
+            else:
+                self.mostrar_cierre_incompleto()
+        finally:
+            self._renovacion_en_curso = False
+
+    def _resolver_error_renovacion(self, error):
+        """Devuelve True solo si el cierre puede continuar sin verificación previa."""
+        if isinstance(error, (
+            RenovacionConcurrenteError,
+            RenovacionCierreBloqueadaError,
+            ErrorTransaccionalRenovacion,
+        )):
+            mensaje = _mensaje_error_transaccional(error)
+            self._cierre_incompleto = True
+            self.servicio.errores.append(f"Renovación: {mensaje}")
+            try:
+                messagebox.showwarning(
+                    "Cierre mensual", f"{mensaje}\n\n{_MSG_CIERRE_INCOMPLETO}", parent=self
+                )
+            except Exception:
+                pass
+            return False
+        self.servicio.errores.append(f"Renovación: {_MSG_ORDINARIA}")
+        try:
+            messagebox.showerror(
+                "Cierre mensual",
+                f"No se pudieron procesar las renovaciones. {_MSG_ORDINARIA}",
+                parent=self,
+            )
+        except Exception:
+            pass
+        return True
+
+    def mostrar_cierre_incompleto(self):
+        self._preparar_paso(5, "CIERRE INCOMPLETO", "La renovación requiere una verificación antes de continuar.")
+        marco = self._panel_centrado(
+            "EL CIERRE MENSUAL QUEDÓ INCOMPLETO",
+            f"Resúmenes generados: {(self.resultado_generacion or {}).get('generados', 0)}\n"
+            f"Renovaciones confirmadas: {_contar(getattr(self.servicio, 'renovaciones', ()))}\n\n"
+            f"{_MSG_CIERRE_INCOMPLETO}",
+        )
+        ctk.CTkButton(marco, text="Volver al Panel de Control", width=190, height=42, fg_color=self.NEGRO, command=self.volver_inicio).pack(pady=(24, 0))
 
     def mostrar_paso_6(self):
+        if self._cierre_incompleto or self._backup_iniciado:
+            return
+        self._backup_iniciado = True
         self._preparar_paso(6, "BACKUP DEL SISTEMA", "El asistente está creando y verificando una copia de la base de datos.")
         marco = self._panel_centrado("Creando backup...", "La copia también se guardará dentro de la carpeta del cierre.")
         self.update_idletasks()
@@ -254,25 +419,40 @@ class CierreMensualFrame(ctk.CTkFrame):
         self._boton_continuar(self.mostrar_paso_7, "Exportar informes")
 
     def mostrar_paso_7(self):
-        self._preparar_paso(7, "INFORMES DEL MES", "Generando el informe mensual en PDF y Excel.")
-        marco = self._panel_centrado("Exportando...", f"Destino: cierres/{self.servicio.periodo}/")
-        self.update_idletasks()
+        if self._cierre_incompleto or self._informes_en_curso or self._informes_exportados:
+            return
+        self._informes_en_curso = True
         try:
-            rutas = self.servicio.exportar_informes()
-        except Exception as error:
-            self.servicio.errores.append(f"Informes: {error}")
+            self._preparar_paso(7, "INFORMES DEL MES", "Generando el informe mensual en PDF y Excel.")
+            marco = self._panel_centrado("Exportando...", f"Destino: cierres/{self.servicio.periodo}/")
+            self.update_idletasks()
+            try:
+                rutas = self.servicio.exportar_informes()
+            except Exception as error:
+                self.servicio.errores.append(f"Informes: {error}")
+                for widget in marco.winfo_children():
+                    widget.destroy()
+                ctk.CTkLabel(marco, text="No se pudieron exportar los informes", font=("Arial", 20, "bold"), text_color=self.ROJO).pack(pady=(10, 8))
+                ctk.CTkLabel(marco, text=str(error), wraplength=650).pack()
+                self._boton_continuar(self.mostrar_paso_7, "Reintentar")
+                return
+            self._informes_exportados = True
+            incidencias = bool(self.servicio.errores)
             for widget in marco.winfo_children():
                 widget.destroy()
-            ctk.CTkLabel(marco, text="No se pudieron exportar los informes", font=("Arial", 20, "bold"), text_color=self.ROJO).pack(pady=(10, 8))
-            ctk.CTkLabel(marco, text=str(error), wraplength=650).pack()
-            self._boton_continuar(self.mostrar_paso_7, "Reintentar")
-            return
-        for widget in marco.winfo_children():
-            widget.destroy()
-        ctk.CTkLabel(marco, text="CIERRE MENSUAL FINALIZADO CORRECTAMENTE", font=("Arial", 20, "bold"), text_color=self.ROJO).pack(pady=(8, 14))
-        ctk.CTkLabel(marco, text=f"PDF: {rutas['pdf']}\n\nExcel: {rutas['excel']}", justify="left", wraplength=700, text_color="#444444").pack()
-        ctk.CTkButton(marco, text="Volver al Panel de Control", width=190, height=42, fg_color=self.NEGRO, command=self.volver_inicio).pack(pady=(24, 0))
-        messagebox.showinfo("Cierre del Mes", "Cierre mensual finalizado correctamente", parent=self)
+            titulo = (
+                "CIERRE MENSUAL FINALIZADO CON INCIDENCIAS" if incidencias
+                else "CIERRE MENSUAL FINALIZADO CORRECTAMENTE"
+            )
+            ctk.CTkLabel(marco, text=titulo, font=("Arial", 20, "bold"), text_color=self.ROJO).pack(pady=(8, 14))
+            ctk.CTkLabel(marco, text=f"PDF: {rutas['pdf']}\n\nExcel: {rutas['excel']}", justify="left", wraplength=700, text_color="#444444").pack()
+            ctk.CTkButton(marco, text="Volver al Panel de Control", width=190, height=42, fg_color=self.NEGRO, command=self.volver_inicio).pack(pady=(24, 0))
+            if incidencias:
+                messagebox.showwarning("Cierre del Mes", "El cierre mensual finalizó con incidencias. Revise el detalle de errores en el informe.", parent=self)
+            else:
+                messagebox.showinfo("Cierre del Mes", "Cierre mensual finalizado correctamente", parent=self)
+        finally:
+            self._informes_en_curso = False
 
     def _panel_centrado(self, titulo, detalle):
         marco = ctk.CTkFrame(self.contenido, fg_color="#F5F5F5", corner_radius=6)
