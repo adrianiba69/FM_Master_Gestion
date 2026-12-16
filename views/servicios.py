@@ -8,6 +8,7 @@ from models.servicio import Servicio
 from database import conectar
 from services.servicio_service import (
     ErrorTransaccionalRenovacion,
+    ErrorTransaccionalServicio,
     EstadoConfirmacion,
     EstadoRecursos,
     RenovacionConcurrenteError,
@@ -15,8 +16,48 @@ from services.servicio_service import (
     RenovacionConfirmadaRecursosError,
     RenovacionInciertaError,
     RenovacionesBloqueadasError,
+    ServicioConfirmacionIncierta,
+    ServicioConfirmadoNoEntregadoError,
+    ServicioConfirmadoRecursosError,
+    ServicioEscrituraConcurrenteError,
+    ServicioEscriturasBloqueadasError,
     ServicioService,
 )
+
+_MSG_ESCRITURA_INCIERTA = (
+    "No se pudo determinar si la operación sobre el servicio quedó confirmada. "
+    "No la repita ni dé por hecho su resultado. Se requiere una verificación "
+    "antes de continuar."
+)
+_MSG_ESCRITURA_CONFIRMADA_RECURSOS = (
+    "La operación sobre el servicio quedó confirmada, pero no se pudo verificar "
+    "la liberación de los recursos. No la repita. Se requiere una verificación."
+)
+_MSG_ESCRITURA_CONFIRMADA_NO_ENTREGADA = (
+    "La operación sobre el servicio quedó confirmada, aunque no pudo completarse "
+    "la entrega de su resultado. No la repita."
+)
+_MSG_ESCRITURA_RECURSOS = (
+    "La operación sobre el servicio no pudo completarse y no se pudo verificar "
+    "la liberación de los recursos. Se requiere una verificación antes de continuar."
+)
+_MSG_ESCRITURA_BLOQUEADA = (
+    "Las operaciones de servicios están inhabilitadas hasta que se verifique la "
+    "operación anterior. La nueva solicitud no se ejecutó."
+)
+_MSG_ESCRITURA_CONCURRENTE = (
+    "Existe otra operación sobre servicios en curso. La nueva solicitud no se ejecutó."
+)
+_MSG_ESCRITURA_ORDINARIA = {
+    "guardar": "No se pudo crear el servicio.",
+    "actualizar": "No se pudo modificar el servicio.",
+    "eliminar": "No se pudo eliminar el servicio.",
+}
+_MSG_ESCRITURA_CONFIRMADA = {
+    "guardar": "El servicio quedó creado.",
+    "actualizar": "El servicio quedó modificado.",
+    "eliminar": "El servicio quedó eliminado.",
+}
 
 _MSG_INCIERTA = (
     "No se pudo determinar si la renovación quedó confirmada. No repita la "
@@ -128,6 +169,134 @@ def _tratar_error_renovacion(ventana, error, id_servicio):
             except Exception:
                 mensaje += "\n" + _MSG_LISTA_NO_ACTUALIZADA
     messagebox.showwarning("Renovacion", mensaje, parent=ventana)
+
+
+def _mostrar_mensaje_escritura(funcion, ventana, mensaje):
+    try:
+        funcion("Servicios", mensaje, parent=ventana)
+    except Exception:
+        pass
+
+
+def _tratar_error_escritura(ventana, error, operacion, id_servicio=None):
+    """Informa el resultado de una escritura fallida sin reintentar ni desbloquear."""
+    if isinstance(error, ServicioEscrituraConcurrenteError):
+        _mostrar_mensaje_escritura(messagebox.showwarning, ventana, _MSG_ESCRITURA_CONCURRENTE)
+        return
+    if isinstance(error, ServicioEscriturasBloqueadasError):
+        ventana._escritura_bloqueada = True
+        _mostrar_mensaje_escritura(messagebox.showwarning, ventana, _MSG_ESCRITURA_BLOQUEADA)
+        return
+    if not isinstance(error, ErrorTransaccionalServicio):
+        mensaje = (
+            str(error) if isinstance(error, ValueError)
+            else _MSG_ESCRITURA_ORDINARIA[operacion]
+        )
+        _mostrar_mensaje_escritura(messagebox.showerror, ventana, mensaje)
+        return
+
+    # Protección previa a cualquier recarga o mensaje susceptible de fallar.
+    ventana._escritura_bloqueada = True
+    confirmada = isinstance(error, (
+        ServicioConfirmadoRecursosError, ServicioConfirmadoNoEntregadoError,
+    ))
+    if isinstance(error, ServicioConfirmadoRecursosError):
+        mensaje = _MSG_ESCRITURA_CONFIRMADA_RECURSOS
+    elif isinstance(error, ServicioConfirmadoNoEntregadoError):
+        mensaje = _MSG_ESCRITURA_CONFIRMADA_NO_ENTREGADA
+    elif isinstance(error, ServicioConfirmacionIncierta):
+        mensaje = _MSG_ESCRITURA_INCIERTA
+    else:
+        mensaje = _MSG_ESCRITURA_RECURSOS
+    if confirmada:
+        identificador = id_servicio
+        if operacion == "guardar":
+            identificador = (
+                error.resultado_legado if error.resultado_disponible else None
+            )
+            if identificador is not None:
+                mensaje += f"\nIdentificador del servicio: {identificador}."
+        mensaje = f"{_MSG_ESCRITURA_CONFIRMADA[operacion]}\n{mensaje}"
+        if error.estado_recursos is EstadoRecursos.LIBERADOS:
+            try:
+                ventana.cargar_servicios(
+                    seleccionar_id=None if operacion == "eliminar" else identificador
+                )
+            except Exception:
+                mensaje += "\n" + _MSG_LISTA_NO_ACTUALIZADA
+    _mostrar_mensaje_escritura(messagebox.showwarning, ventana, mensaje)
+
+
+def _escritura_permitida(ventana):
+    if getattr(ventana, "_escritura_en_curso", False):
+        return False
+    if getattr(ventana, "_renovacion_en_curso", False):
+        return False
+    if getattr(ventana, "_renovacion_bloqueada", False):
+        _mostrar_mensaje_escritura(
+            messagebox.showwarning, ventana, _MSG_ESCRITURA_BLOQUEADA
+        )
+        return False
+    if getattr(ventana, "_escritura_bloqueada", False):
+        _mostrar_mensaje_escritura(
+            messagebox.showwarning, ventana, _MSG_ESCRITURA_BLOQUEADA
+        )
+        return False
+    return True
+
+
+def _botones_escritura(ventana):
+    return {
+        nombre: getattr(ventana, nombre, None)
+        for nombre in (
+            "boton_guardar", "boton_modificar", "boton_eliminar", "boton_renovar",
+        )
+    }
+
+
+def _deshabilitar_escrituras(ventana):
+    for nombre, boton in _botones_escritura(ventana).items():
+        if nombre != "boton_renovar":
+            _configurar_boton(boton, "disabled")
+
+
+def _comenzar_escritura(ventana):
+    ventana._escritura_en_curso = True
+    ventana._estado_renovar_diferido = None
+    botones = _botones_escritura(ventana)
+    previos = {nombre: _leer_estado_boton(boton) for nombre, boton in botones.items()}
+    for boton in botones.values():
+        _configurar_boton(boton, "disabled")
+    return previos
+
+
+def _finalizar_escritura(ventana, previos):
+    ventana._escritura_en_curso = False
+    diferido = getattr(ventana, "_estado_renovar_diferido", None)
+    ventana._estado_renovar_diferido = None
+    renovacion_bloqueada = getattr(ventana, "_renovacion_bloqueada", False)
+    escritura_bloqueada = getattr(ventana, "_escritura_bloqueada", False)
+    for nombre, boton in _botones_escritura(ventana).items():
+        bloqueado = (
+            renovacion_bloqueada or escritura_bloqueada
+        )
+        previo = previos.get(nombre, "normal")
+        if nombre == "boton_renovar" and diferido is not None:
+            previo = diferido
+        _configurar_boton(boton, "disabled" if bloqueado else previo)
+
+
+def _ejecutar_escritura(ventana, operacion, ejecutar, id_servicio=None):
+    """Ejecuta ejecutar() y devuelve (confirmada, resultado) sin ocultar BaseException."""
+    try:
+        return True, ejecutar()
+    except Exception as error:
+        _tratar_error_escritura(ventana, error, operacion, id_servicio)
+        return False, None
+    except BaseException:
+        ventana._escritura_bloqueada = True
+        raise
+
 
 try:
     from services.catalogo_service import CatalogoService
@@ -471,41 +640,99 @@ class ServiciosWindow(ctk.CTkToplevel):
         )
 
     def guardar_servicio(self):
-        servicio = self.obtener_servicio_formulario()
-        if servicio is None:
+        if not _escritura_permitida(self):
             return
+        previos = _comenzar_escritura(self)
+        try:
+            servicio = self.obtener_servicio_formulario()
+            if servicio is None:
+                return
 
-        nuevo_id = ServicioService.guardar(servicio)
-        self.cargar_servicios(seleccionar_id=nuevo_id)
-        self.limpiar_formulario(limpiar_seleccion=False)
-        messagebox.showinfo(
-            "Servicios",
-            "Servicio creado correctamente.",
-            parent=self,
-        )
+            confirmada, nuevo_id = _ejecutar_escritura(
+                self,
+                "guardar", lambda: ServicioService.guardar(servicio)
+            )
+            if not confirmada:
+                return
+
+            # Protección previa a cualquier recarga o mensaje susceptible de fallar.
+            self._escritura_bloqueada = True
+            try:
+                self.cargar_servicios(seleccionar_id=nuevo_id)
+                self.limpiar_formulario(limpiar_seleccion=False)
+            except Exception:
+                _mostrar_mensaje_escritura(
+                    messagebox.showwarning,
+                    self,
+                    f"El servicio quedó creado (identificador {nuevo_id}). "
+                    f"{_MSG_LISTA_NO_ACTUALIZADA} No repita la operación.",
+                )
+                return
+            try:
+                messagebox.showinfo(
+                    "Servicios",
+                    "Servicio creado correctamente.",
+                    parent=self,
+                )
+            except Exception:
+                return
+            self._escritura_bloqueada = False
+        finally:
+            _finalizar_escritura(self, previos)
 
     def modificar_servicio(self):
-        id_servicio = self.obtener_id_seleccionado()
-        if id_servicio is None:
-            messagebox.showwarning("Atencion", "Seleccione un servicio para modificar.")
+        if not _escritura_permitida(self):
             return
+        previos = _comenzar_escritura(self)
+        try:
+            id_servicio = self.obtener_id_seleccionado()
+            if id_servicio is None:
+                messagebox.showwarning("Atencion", "Seleccione un servicio para modificar.")
+                return
 
-        servicio = self.obtener_servicio_formulario(id_servicio=id_servicio)
-        if servicio is None:
-            return
+            servicio = self.obtener_servicio_formulario(id_servicio=id_servicio)
+            if servicio is None:
+                return
 
-        ServicioService.actualizar(servicio)
-        self.cargar_servicios(seleccionar_id=id_servicio)
-        messagebox.showinfo(
-            "Servicios",
-            "Servicio modificado correctamente.",
-            parent=self,
-        )
+            confirmada, _ = _ejecutar_escritura(
+                self,
+                "actualizar", lambda: ServicioService.actualizar(servicio), id_servicio
+            )
+            if not confirmada:
+                return
+
+            self._escritura_bloqueada = True
+            try:
+                self.cargar_servicios(seleccionar_id=id_servicio)
+            except Exception:
+                _mostrar_mensaje_escritura(
+                    messagebox.showwarning,
+                    self,
+                    f"El servicio quedó modificado. {_MSG_LISTA_NO_ACTUALIZADA} "
+                    "No repita la operación.",
+                )
+                return
+            try:
+                messagebox.showinfo(
+                    "Servicios",
+                    "Servicio modificado correctamente.",
+                    parent=self,
+                )
+            except Exception:
+                return
+            self._escritura_bloqueada = False
+        finally:
+            _finalizar_escritura(self, previos)
 
     def renovar_periodo(self):
+        if getattr(self, "_escritura_en_curso", False):
+            return
         if getattr(self, "_renovacion_en_curso", False):
             return
         if getattr(self, "_renovacion_bloqueada", False):
+            messagebox.showwarning("Renovacion", _MSG_ACCION_BLOQUEADA, parent=self)
+            return
+        if getattr(self, "_escritura_bloqueada", False):
             messagebox.showwarning("Renovacion", _MSG_ACCION_BLOQUEADA, parent=self)
             return
         id_servicio = self.obtener_id_seleccionado()
@@ -555,27 +782,54 @@ class ServiciosWindow(ctk.CTkToplevel):
             self._renovacion_en_curso = False
             _configurar_boton(
                 boton,
-                "disabled" if getattr(self, "_renovacion_bloqueada", False)
+                "disabled"
+                if getattr(self, "_renovacion_bloqueada", False)
+                or getattr(self, "_escritura_bloqueada", False)
                 else estado_previo,
             )
+            if getattr(self, "_renovacion_bloqueada", False):
+                _deshabilitar_escrituras(self)
 
     def eliminar_servicio_seleccionado(self):
-        id_servicio = self.obtener_id_seleccionado()
-        if id_servicio is None:
-            messagebox.showwarning("Atencion", "Seleccione un servicio para eliminar.")
+        if not _escritura_permitida(self):
             return
+        previos = _comenzar_escritura(self)
+        try:
+            id_servicio = self.obtener_id_seleccionado()
+            if id_servicio is None:
+                messagebox.showwarning("Atencion", "Seleccione un servicio para eliminar.")
+                return
 
-        valores = self.tabla.item(self.tabla.selection()[0], "values")
-        if not messagebox.askyesno(
-            "Confirmar eliminacion",
-            f"Desea eliminar el servicio '{valores[1]}'?",
-            parent=self,
-        ):
-            return
+            valores = self.tabla.item(self.tabla.selection()[0], "values")
+            if not messagebox.askyesno(
+                "Confirmar eliminacion",
+                f"Desea eliminar el servicio '{valores[1]}'?",
+                parent=self,
+            ):
+                return
 
-        ServicioService.eliminar(id_servicio)
-        self.cargar_servicios()
-        self.limpiar_formulario()
+            confirmada, _ = _ejecutar_escritura(
+                self,
+                "eliminar", lambda: ServicioService.eliminar(id_servicio), id_servicio
+            )
+            if not confirmada:
+                return
+
+            self._escritura_bloqueada = True
+            try:
+                self.cargar_servicios()
+                self.limpiar_formulario()
+            except Exception:
+                _mostrar_mensaje_escritura(
+                    messagebox.showwarning,
+                    self,
+                    f"El servicio quedó eliminado. {_MSG_LISTA_NO_ACTUALIZADA} "
+                    "No repita la operación.",
+                )
+                return
+            self._escritura_bloqueada = False
+        finally:
+            _finalizar_escritura(self, previos)
 
     def cargar_seleccion_en_formulario(self, _evento=None):
         id_servicio = self.obtener_id_seleccionado()
@@ -603,9 +857,14 @@ class ServiciosWindow(ctk.CTkToplevel):
         self.renovable_var.set(1 if fila[10] else 0)
         self.boton_renovar.configure(
             state="normal"
-            if fila[10] and not getattr(self, "_renovacion_bloqueada", False)
+            if fila[10]
+            and not getattr(self, "_renovacion_bloqueada", False)
+            and not getattr(self, "_escritura_bloqueada", False)
+            and not getattr(self, "_escritura_en_curso", False)
             else "disabled"
         )
+        if getattr(self, "_escritura_en_curso", False):
+            self._estado_renovar_diferido = "normal" if fila[10] else "disabled"
 
     def limpiar_formulario(self, limpiar_seleccion=True):
         for clave in self.campos_formulario:
@@ -619,6 +878,8 @@ class ServiciosWindow(ctk.CTkToplevel):
         self.activo_var.set(1)
         self.renovable_var.set(1)
         self.boton_renovar.configure(state="disabled")
+        if getattr(self, "_escritura_en_curso", False):
+            self._estado_renovar_diferido = "disabled"
         if limpiar_seleccion:
             self.tabla.selection_remove(self.tabla.selection())
         self.campos_formulario["concepto"].focus_set()

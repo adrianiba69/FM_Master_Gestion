@@ -243,6 +243,305 @@ def _limpiar_transaccion_renovacion(conn, cursor, revertir):
     )
 
 
+@dataclass(frozen=True)
+class _BloqueoEscrituras:
+    operacion: str
+    fase: str
+    confirmacion: EstadoConfirmacion
+    rollback: EstadoRollback
+    recursos: EstadoRecursos
+    motivo: str
+    tipo_causa: str = ""
+    mensaje_causa: str = ""
+    resultado_confirmado: str = ""
+
+
+class ErrorTransaccionalServicio(RuntimeError):
+    def __init__(
+        self, mensaje, *, operacion, fase, confirmacion, rollback, recursos,
+        causa_original=None, resultado_legado=None, resultado_disponible=False,
+    ):
+        super().__init__(mensaje)
+        self.operacion = operacion
+        self.fase = fase
+        self.estado_confirmacion = confirmacion
+        self.estado_rollback = rollback
+        self.estado_recursos = recursos
+        self.causa_original = causa_original
+        self.resultado_legado = resultado_legado
+        self.resultado_disponible = resultado_disponible
+
+
+class ServicioConfirmacionIncierta(ErrorTransaccionalServicio):
+    """No se puede afirmar si la escritura quedó confirmada o revertida."""
+
+
+class ServicioRecursosNoVerificadosError(ErrorTransaccionalServicio):
+    """La escritura falló y no se verificó la liberación de recursos."""
+
+
+class ServicioConfirmadoRecursosError(ErrorTransaccionalServicio):
+    """La escritura se confirmó, pero no se verificó la liberación de recursos."""
+
+
+class ServicioConfirmadoNoEntregadoError(ErrorTransaccionalServicio):
+    """La escritura se confirmó, pero su resultado no pudo entregarse."""
+
+
+class ServicioEscriturasBloqueadasError(ErrorTransaccionalServicio):
+    """No se inicia otra escritura mientras exista una operación sin resolver."""
+
+    def __init__(self, operacion, bloqueo, origen="servicios"):
+        self.operacion_bloqueante = bloqueo.operacion
+        self.motivo_bloqueo = bloqueo.motivo
+        self.origen_bloqueo = origen
+        super().__init__(
+            "Las escrituras de servicios están bloqueadas por una operación que "
+            "requiere verificación; no la vuelva a ejecutar.",
+            operacion=operacion,
+            fase="preconexion",
+            confirmacion=bloqueo.confirmacion,
+            rollback=bloqueo.rollback,
+            recursos=bloqueo.recursos,
+        )
+
+
+class ServicioEscrituraConcurrenteError(ErrorTransaccionalServicio):
+    """Existe otra escritura de servicios en ejecución; no se inició una operación."""
+
+    def __init__(self, operacion):
+        super().__init__(
+            "Existe otra escritura de servicios en ejecución; no se inició una operación nueva.",
+            operacion=operacion,
+            fase="preconexion",
+            confirmacion=EstadoConfirmacion.NO_INICIADA,
+            rollback=EstadoRollback.NO_REALIZADO,
+            recursos=EstadoRecursos.NO_APLICA,
+        )
+
+
+_bloqueo_escrituras_lock = threading.Lock()
+_bloqueo_escrituras = None
+_ejecucion_escrituras_lock = threading.Lock()
+_SIN_RESULTADO = object()
+
+
+def _obtener_bloqueo_escrituras_servicios():
+    with _bloqueo_escrituras_lock:
+        return _bloqueo_escrituras
+
+
+def _establecer_bloqueo_escrituras_servicios(
+    operacion, fase, confirmacion, rollback, recursos, motivo, causa=None,
+    resultado_disponible=False, resultado=None,
+):
+    """Conserva el primer motivo; solo guarda texto, nunca conexiones ni trazas."""
+    global _bloqueo_escrituras
+    bloqueo = _BloqueoEscrituras(
+        operacion=operacion,
+        fase=fase,
+        confirmacion=confirmacion,
+        rollback=rollback,
+        recursos=recursos,
+        motivo=motivo,
+        tipo_causa=type(causa).__name__ if causa is not None else "",
+        mensaje_causa=str(causa)[:240] if causa is not None else "",
+        resultado_confirmado=repr(resultado) if resultado_disponible else "",
+    )
+    with _bloqueo_escrituras_lock:
+        if _bloqueo_escrituras is None:
+            _bloqueo_escrituras = bloqueo
+        else:
+            bloqueo = _bloqueo_escrituras
+    return bloqueo
+
+
+def _ejecutar_escritura_servicio(operacion, preparar, extraer=None):
+    """Ejecuta una única escritura (guardar/actualizar/eliminar) con una transacción verificable.
+
+    preparar() devuelve (sql, parametros) antes de conectar; extraer(cursor) se evalúa
+    antes del commit y solo se publica si la confirmación es segura.
+
+    Una BaseException posterior al intento de commit o con recursos aún sin verificar se
+    registra como bloqueo (conservando el primer motivo) y se propaga intacta. Esto cubre los
+    puntos controlables del código; no elimina toda ventana de interrupción asincrónica.
+    ServicioConfirmadoNoEntregadoError solo se lanza si una Exception ordinaria llegara con la
+    confirmación ya fijada; hoy, tras el commit solo se ejecutan asignaciones, por lo que existe
+    por contrato y para los consumidores.
+    """
+    if not _ejecucion_escrituras_lock.acquire(blocking=False):
+        raise ServicioEscrituraConcurrenteError(operacion)
+    conn = None
+    cur = None
+    fase = "conexion"
+    escritura_iniciada = False
+    commit_intentado = False
+    confirmacion = EstadoConfirmacion.NO_INICIADA
+    estado_rollback = EstadoRollback.NO_REALIZADO
+    estado_recursos = EstadoRecursos.NO_APLICA
+    confirmado = _SIN_RESULTADO
+
+    def bloquear(fase_bloqueo, motivo, causa):
+        publicado = (
+            confirmacion is EstadoConfirmacion.CONFIRMADA and confirmado is not _SIN_RESULTADO
+        )
+        _establecer_bloqueo_escrituras_servicios(
+            operacion, fase_bloqueo, confirmacion, estado_rollback,
+            estado_recursos, motivo, causa=causa,
+            resultado_disponible=publicado,
+            resultado=confirmado if publicado else None,
+        )
+
+    try:
+        bloqueo = _obtener_bloqueo_escrituras_servicios()
+        if bloqueo is not None:
+            raise ServicioEscriturasBloqueadasError(operacion, bloqueo)
+        bloqueo_renovaciones = _obtener_bloqueo_renovaciones()
+        if bloqueo_renovaciones is not None:
+            raise ServicioEscriturasBloqueadasError(
+                operacion, bloqueo_renovaciones, origen="renovaciones"
+            )
+
+        sql, parametros = preparar()
+        error_original = None
+        traza_original = None
+        candidato = _SIN_RESULTADO
+        limpieza = None
+
+        try:
+            conn = conectar()
+            estado_recursos = EstadoRecursos.NO_VERIFICADOS
+            fase = "cursor"
+            cur = conn.cursor()
+            fase = "escritura"
+            escritura_iniciada = True
+            cur.execute(sql, parametros)
+            fase = "resultado"
+            candidato = extraer(cur) if extraer is not None else None
+            fase = "commit"
+            commit_intentado = True
+            conn.commit()
+            confirmacion = EstadoConfirmacion.CONFIRMADA
+            confirmado = candidato
+            fase = "cierre"
+        except BaseException as error:
+            error_original = error
+            traza_original = error.__traceback__
+        finally:
+            if conn is not None:
+                revertir = (
+                    error_original is not None
+                    and escritura_iniciada
+                    and not commit_intentado
+                )
+                limpieza = _limpiar_transaccion_renovacion(conn, cur, revertir)
+                estado_rollback = limpieza.rollback
+                estado_recursos = limpieza.recursos
+            cur = None
+            conn = None
+        candidato = _SIN_RESULTADO
+
+        disponible = confirmado is not _SIN_RESULTADO
+        legado = confirmado if disponible else None
+
+        def construir(clase, mensaje, fase_error, causa, con_resultado=False):
+            return clase(
+                mensaje,
+                operacion=operacion,
+                fase=fase_error,
+                confirmacion=confirmacion,
+                rollback=estado_rollback,
+                recursos=estado_recursos,
+                causa_original=causa,
+                resultado_legado=legado if con_resultado else None,
+                resultado_disponible=disponible if con_resultado else False,
+            )
+
+        if error_original is not None:
+            if commit_intentado:
+                if confirmacion is not EstadoConfirmacion.CONFIRMADA:
+                    confirmacion = EstadoConfirmacion.INCIERTA
+            elif escritura_iniciada:
+                confirmacion = (
+                    EstadoConfirmacion.REVERTIDA
+                    if estado_rollback is EstadoRollback.CONFIRMADO
+                    else EstadoConfirmacion.INCIERTA
+                )
+
+            if (
+                confirmacion is EstadoConfirmacion.INCIERTA
+                or estado_recursos is EstadoRecursos.NO_VERIFICADOS
+                or (
+                    not isinstance(error_original, Exception)
+                    and confirmacion is EstadoConfirmacion.CONFIRMADA
+                )
+            ):
+                bloquear(fase, "resultado_requiere_verificacion", error_original)
+
+            disponible = confirmacion is EstadoConfirmacion.CONFIRMADA and confirmado is not _SIN_RESULTADO
+            legado = confirmado if disponible else None
+
+            if not isinstance(error_original, Exception):
+                raise error_original.with_traceback(traza_original)
+
+            if limpieza is not None and limpieza.interrupcion is not None:
+                if confirmacion is EstadoConfirmacion.CONFIRMADA:
+                    bloquear(fase, "interrupcion_tras_confirmacion", limpieza.interrupcion)
+                raise limpieza.interrupcion from error_original
+
+            if confirmacion is EstadoConfirmacion.INCIERTA:
+                raise construir(
+                    ServicioConfirmacionIncierta,
+                    "La escritura del servicio tiene confirmación incierta; "
+                    "no la vuelva a ejecutar.",
+                    fase, error_original,
+                ) from error_original
+            if confirmacion is EstadoConfirmacion.CONFIRMADA:
+                raise construir(
+                    ServicioConfirmadoNoEntregadoError,
+                    "La escritura del servicio se confirmó, pero su resultado no pudo "
+                    "entregarse; no la vuelva a ejecutar.",
+                    fase, error_original, con_resultado=True,
+                ) from error_original
+            if estado_recursos is EstadoRecursos.NO_VERIFICADOS:
+                raise construir(
+                    ServicioRecursosNoVerificadosError,
+                    "No se verificó la liberación de recursos de la escritura del servicio.",
+                    fase, error_original,
+                ) from error_original
+            raise error_original.with_traceback(traza_original)
+
+        if limpieza is not None and limpieza.interrupcion is not None:
+            bloquear("cierre", "interrupcion_tras_confirmacion", limpieza.interrupcion)
+            raise limpieza.interrupcion
+
+        if estado_recursos is EstadoRecursos.NO_VERIFICADOS:
+            causa = (
+                limpieza.error
+                if limpieza is not None and limpieza.error is not None
+                else RuntimeError("No se pudo verificar el cierre de la conexión.")
+            )
+            bloquear("cierre", "recursos_no_verificados", causa)
+            raise construir(
+                ServicioConfirmadoRecursosError,
+                "La escritura del servicio se confirmó, pero no se verificó el cierre "
+                "de la conexión; no la vuelva a ejecutar.",
+                "cierre", causa, con_resultado=True,
+            ) from causa
+
+        return confirmado
+    except BaseException:
+        if commit_intentado or conn is not None:
+            if commit_intentado and confirmacion is not EstadoConfirmacion.CONFIRMADA:
+                confirmacion = EstadoConfirmacion.INCIERTA
+            if conn is not None:
+                estado_recursos = EstadoRecursos.NO_VERIFICADOS
+            bloquear(fase, "interrupcion_posterior_a_la_confirmacion", None)
+        raise
+    finally:
+        _ejecucion_escrituras_lock.release()
+
+
 class SenalRecalculo:
     """Senal fuera de banda de la ultima operacion de recalcular_estados() en el hilo actual.
 
@@ -530,58 +829,56 @@ class ServicioService:
 
     @staticmethod
     def guardar(servicio):
-        referencia = date.today()
-        inicio = ServicioService._fecha(servicio.fecha_inicio or referencia)
-        fin = ServicioService._fecha(servicio.fecha_fin) if str(servicio.fecha_fin or "").strip() else ServicioService.sumar_un_mes(inicio)
-        renovable = 1 if servicio.renovable else 0
-        if fin < referencia:
-            estado = "Vencido" if renovable == 1 else "Finalizado"
-        else:
-            estado = "Activo"
-        conn = conectar()
-        cur = conn.cursor()
-        cur.execute("""
+        def preparar():
+            referencia = date.today()
+            inicio = ServicioService._fecha(servicio.fecha_inicio or referencia)
+            fin = ServicioService._fecha(servicio.fecha_fin) if str(servicio.fecha_fin or "").strip() else ServicioService.sumar_un_mes(inicio)
+            renovable = 1 if servicio.renovable else 0
+            if fin < referencia:
+                estado = "Vencido" if renovable == 1 else "Finalizado"
+            else:
+                estado = "Activo"
+            return ("""
             INSERT INTO servicios(
                 cliente_id, concepto, descripcion, cantidad, importe,
                 descuento, activo, fecha_inicio, fecha_fin, renovable,
                 estado_periodo
             ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
         """, (
-            servicio.cliente_id, servicio.concepto, servicio.descripcion,
-            servicio.cantidad, servicio.importe, servicio.descuento,
-            servicio.activo, inicio.isoformat(), fin.isoformat(),
-            renovable, estado,
-        ))
-        servicio_id = cur.lastrowid
-        conn.commit()
-        conn.close()
-        return servicio_id
+                servicio.cliente_id, servicio.concepto, servicio.descripcion,
+                servicio.cantidad, servicio.importe, servicio.descuento,
+                servicio.activo, inicio.isoformat(), fin.isoformat(),
+                renovable, estado,
+            ))
+
+        return _ejecutar_escritura_servicio(
+            "guardar", preparar, lambda cur: cur.lastrowid
+        )
 
     @staticmethod
     def actualizar(servicio):
-        referencia = date.today()
-        inicio = ServicioService._fecha(servicio.fecha_inicio or referencia)
-        fin = ServicioService._fecha(servicio.fecha_fin) if str(servicio.fecha_fin or "").strip() else ServicioService.sumar_un_mes(inicio)
-        if fin < referencia:
-            estado = "Vencido" if servicio.renovable else "Finalizado"
-        else:
-            estado = "Activo"
-        conn = conectar()
-        cur = conn.cursor()
-        cur.execute("""
+        def preparar():
+            referencia = date.today()
+            inicio = ServicioService._fecha(servicio.fecha_inicio or referencia)
+            fin = ServicioService._fecha(servicio.fecha_fin) if str(servicio.fecha_fin or "").strip() else ServicioService.sumar_un_mes(inicio)
+            if fin < referencia:
+                estado = "Vencido" if servicio.renovable else "Finalizado"
+            else:
+                estado = "Activo"
+            return ("""
             UPDATE servicios
             SET concepto=?, descripcion=?, cantidad=?, importe=?, descuento=?,
                 activo=?, fecha_inicio=?, fecha_fin=?, renovable=?,
                 estado_periodo=?
             WHERE id=?
         """, (
-            servicio.concepto, servicio.descripcion, servicio.cantidad,
-            servicio.importe, servicio.descuento, servicio.activo,
-            inicio.isoformat(), fin.isoformat(), 1 if servicio.renovable else 0,
-            estado, servicio.id,
-        ))
-        conn.commit()
-        conn.close()
+                servicio.concepto, servicio.descripcion, servicio.cantidad,
+                servicio.importe, servicio.descuento, servicio.activo,
+                inicio.isoformat(), fin.isoformat(), 1 if servicio.renovable else 0,
+                estado, servicio.id,
+            ))
+
+        _ejecutar_escritura_servicio("actualizar", preparar)
 
     @staticmethod
     def renovar_periodo(id_servicio):
@@ -937,11 +1234,10 @@ class ServicioService:
 
     @staticmethod
     def eliminar(id_servicio):
-        conn = conectar()
-        cur = conn.cursor()
-        cur.execute("DELETE FROM servicios WHERE id=?", (id_servicio,))
-        conn.commit()
-        conn.close()
+        _ejecutar_escritura_servicio(
+            "eliminar",
+            lambda: ("DELETE FROM servicios WHERE id=?", (id_servicio,)),
+        )
 
     @staticmethod
     def total_cliente(cliente_id, fecha_referencia=None):
