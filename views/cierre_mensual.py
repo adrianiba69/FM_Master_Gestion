@@ -7,6 +7,13 @@ from services.cierre_mensual_service import (
     CierreMensualService,
     RenovacionCierreBloqueadaError,
 )
+from services.resumen_service import (
+    ResumenConcurrenteError,
+    ResumenConfirmadoNoEntregadoError,
+    ResumenConfirmadoRecursosError,
+    ResumenInciertoError,
+    ResumenesBloqueadosError,
+)
 from services.servicio_service import (
     ErrorTransaccionalRenovacion,
     EstadoConfirmacion,
@@ -16,6 +23,61 @@ from services.servicio_service import (
     RenovacionInciertaError,
     RenovacionesBloqueadasError,
 )
+
+_MSG_RES_INCIERTA = (
+    "No se pudo determinar si los resúmenes quedaron confirmados. No repita la "
+    "operación. Se requiere una verificación antes de continuar."
+)
+_MSG_RES_CONFIRMADA_RECURSOS = (
+    "El resumen quedó confirmado, pero no se pudo verificar la liberación de los "
+    "recursos. No lo genere nuevamente. Se requiere una verificación."
+)
+_MSG_RES_NO_ENTREGADA = (
+    "El resumen quedó confirmado, aunque no pudo entregarse completamente. No lo "
+    "genere nuevamente."
+)
+_MSG_RES_BLOQUEADA = (
+    "Existe una operación de resúmenes pendiente de verificación. La nueva "
+    "solicitud no se ejecutó."
+)
+_MSG_RES_CONCURRENTE = (
+    "Existe otra operación de resúmenes en curso. La nueva solicitud no se ejecutó."
+)
+_MSG_RES_VERIFICACION = (
+    "La operación de resúmenes requiere una verificación. No se continuó con más "
+    "clientes."
+)
+_MSG_RES_YA_RESUELTA = (
+    "La generación de resúmenes de este cierre ya fue resuelta. El resultado se "
+    "conserva y la nueva solicitud no se ejecutó."
+)
+_MSG_RES_PRESENTACION = (
+    "La generación de resúmenes quedó confirmada, pero no pudo mostrarse el "
+    "resultado. No la repita; el resultado se conserva."
+)
+_MSG_RES_COMPENSACION_RECHAZADA = (
+    "La compensación de un resumen no se ejecutó por una operación en curso. El "
+    "resumen sigue confirmado y se detuvo el procesamiento."
+)
+_MSG_RES_CIERRE_INCOMPLETO = (
+    "El cierre quedó incompleto: no se ejecutaron la renovación, el backup ni los "
+    "informes. Los resúmenes confirmados se conservan. No repita la generación "
+    "desde este cierre."
+)
+
+
+def _mensaje_error_resumenes(error):
+    if isinstance(error, ResumenConcurrenteError):
+        return _MSG_RES_CONCURRENTE
+    if isinstance(error, ResumenesBloqueadosError):
+        return _MSG_RES_BLOQUEADA
+    if isinstance(error, ResumenConfirmadoRecursosError):
+        return _MSG_RES_CONFIRMADA_RECURSOS
+    if isinstance(error, ResumenConfirmadoNoEntregadoError):
+        return _MSG_RES_NO_ENTREGADA
+    if isinstance(error, ResumenInciertoError):
+        return _MSG_RES_INCIERTA
+    return _MSG_RES_VERIFICACION
 
 _MSG_INCIERTA = (
     "No se pudo determinar si la renovación quedó confirmada. No repita la "
@@ -82,6 +144,15 @@ def _configurar_boton(boton, estado):
         pass
 
 
+def _configurar_boton_texto(boton, estado, texto):
+    if boton is None:
+        return
+    try:
+        boton.configure(state=estado, text=texto)
+    except TclError:
+        pass
+
+
 def _contar(valor):
     try:
         return len(valor)
@@ -99,6 +170,10 @@ class CierreMensualFrame(ctk.CTkFrame):
     _backup_iniciado = False
     _informes_en_curso = False
     _informes_exportados = False
+    _generacion_en_curso = False
+    _generacion_resuelta = False
+    _presentacion_pendiente = False
+    _resumenes_bloqueados = False
     boton_renovar_si = None
     boton_renovar_no = None
 
@@ -278,12 +353,73 @@ class CierreMensualFrame(ctk.CTkFrame):
             fg_color=self.ROJO, hover_color="#990000", command=self.generar_resumenes,
         )
         self.boton_generar.pack(pady=(20, 0))
+        if self._generacion_en_curso:
+            _configurar_boton_texto(self.boton_generar, "disabled", "Generando...")
+        elif self._generacion_resuelta or self._resumenes_bloqueados:
+            _configurar_boton_texto(self.boton_generar, "disabled", "Generación resuelta")
 
     def generar_resumenes(self):
-        self.boton_generar.configure(state="disabled", text="Generando...")
-        self.update_idletasks()
-        self.resultado_generacion = self.servicio.generar_resumenes(sorted(self.seleccionados))
-        self.mostrar_paso_4()
+        if self._generacion_en_curso:
+            return
+        if self._resumenes_bloqueados:
+            self._avisar_resumenes(_MSG_RES_BLOQUEADA)
+            return
+        if self._generacion_resuelta:
+            self._avisar_resumenes(_MSG_RES_YA_RESUELTA)
+            return
+        self._generacion_en_curso = True
+        try:
+            _configurar_boton_texto(self.boton_generar, "disabled", "Generando...")
+            try:
+                self.update_idletasks()
+            except TclError:
+                pass
+            try:
+                resultado = self.servicio.generar_resumenes(sorted(self.seleccionados))
+            except BaseException:
+                self._bloquear_resumenes()
+                raise
+            self.resultado_generacion = resultado
+            if resultado.get("rechazada_concurrencia"):
+                self._avisar_resumenes(_MSG_RES_CONCURRENTE)
+                _configurar_boton_texto(
+                    self.boton_generar, "normal", "Generar todos los resúmenes PDF"
+                )
+                return
+            # Resuelta antes de cualquier presentación: no se repite la generación.
+            self._generacion_resuelta = True
+            if resultado.get("requiere_verificacion"):
+                self._bloquear_resumenes()
+                self._avisar_resumenes(
+                    _mensaje_error_resumenes(resultado.get("error_transaccional"))
+                    + "\n\n" + _MSG_RES_CIERRE_INCOMPLETO
+                )
+                self._presentar_paso_4(self.mostrar_paso_4)
+                return
+            if resultado.get("compensacion_rechazada"):
+                self._avisar_resumenes(_MSG_RES_COMPENSACION_RECHAZADA)
+            self._presentar_paso_4(self.mostrar_paso_4)
+        finally:
+            self._generacion_en_curso = False
+
+    def _presentar_paso_4(self, presentar):
+        self._presentacion_pendiente = True
+        try:
+            presentar()
+        except Exception:
+            self._avisar_resumenes(_MSG_RES_PRESENTACION)
+            return
+        self._presentacion_pendiente = False
+
+    def _bloquear_resumenes(self):
+        self._resumenes_bloqueados = True
+        self._cierre_incompleto = True
+
+    def _avisar_resumenes(self, mensaje):
+        try:
+            messagebox.showwarning("Cierre mensual", mensaje, parent=self)
+        except Exception:
+            pass
 
     def mostrar_paso_4(self):
         self._preparar_paso(4, "RESULTADO DE GENERACIÓN", "Resumen de la emisión realizada durante este cierre.")
@@ -389,6 +525,15 @@ class CierreMensualFrame(ctk.CTkFrame):
         return True
 
     def mostrar_cierre_incompleto(self):
+        if self._resumenes_bloqueados:
+            self._preparar_paso(5, "CIERRE INCOMPLETO", "La generación de resúmenes requiere una verificación antes de continuar.")
+            marco = self._panel_centrado(
+                "EL CIERRE MENSUAL QUEDÓ INCOMPLETO",
+                f"Resúmenes generados: {(self.resultado_generacion or {}).get('generados', 0)}\n\n"
+                f"{_MSG_RES_CIERRE_INCOMPLETO}",
+            )
+            ctk.CTkButton(marco, text="Volver al Panel de Control", width=190, height=42, fg_color=self.NEGRO, command=self.volver_inicio).pack(pady=(24, 0))
+            return
         self._preparar_paso(5, "CIERRE INCOMPLETO", "La renovación requiere una verificación antes de continuar.")
         marco = self._panel_centrado(
             "EL CIERRE MENSUAL QUEDÓ INCOMPLETO",

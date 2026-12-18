@@ -1,9 +1,312 @@
+import threading
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
 from database import conectar
 from models.resumen import Resumen, ResumenConcepto
 from services.emisor_service import EmisorService
+from services.servicio_service import (
+    EstadoConfirmacion,
+    EstadoRecursos,
+    EstadoRollback,
+    _limpiar_transaccion_renovacion,
+)
+
+
+class ErrorTransaccionalResumen(RuntimeError):
+    """Resultado transaccional no ordinario de una operación de resúmenes."""
+
+    def __init__(
+        self, mensaje, *, operacion, fase, confirmacion, rollback, recursos,
+        causa_original=None, resumen_ids_confirmados=(),
+        resumen_ids_candidatos=(), resultado_legado=None,
+    ):
+        super().__init__(mensaje)
+        self.operacion = operacion
+        self.fase = fase
+        self.estado_confirmacion = confirmacion
+        self.estado_rollback = rollback
+        self.estado_recursos = recursos
+        self.causa_original = causa_original
+        self.resumen_ids_confirmados = tuple(resumen_ids_confirmados)
+        self.resumen_ids_candidatos = tuple(resumen_ids_candidatos)
+        self.resultado_legado = resultado_legado
+
+
+class ResumenInciertoError(ErrorTransaccionalResumen):
+    """No puede afirmarse que la operación se haya confirmado ni revertido."""
+
+
+class ResumenConfirmadoRecursosError(ErrorTransaccionalResumen):
+    """La operación se confirmó, pero no se verificó la liberación de recursos."""
+
+
+class ResumenConfirmadoNoEntregadoError(ErrorTransaccionalResumen):
+    """La operación se confirmó, pero su resultado no pudo entregarse completo."""
+
+
+class ResumenesBloqueadosError(ErrorTransaccionalResumen):
+    """No se inicia otra operación de resúmenes mientras exista una sin resolver."""
+
+    def __init__(self, operacion, bloqueo):
+        self.operacion_bloqueante = bloqueo.operacion
+        self.motivo_bloqueo = bloqueo.motivo
+        super().__init__(
+            "Las operaciones de resúmenes están bloqueadas por una operación que "
+            "requiere verificación.",
+            operacion=operacion,
+            fase="preconexion",
+            confirmacion=bloqueo.confirmacion,
+            rollback=bloqueo.rollback,
+            recursos=bloqueo.recursos,
+        )
+
+
+class ResumenConcurrenteError(RuntimeError):
+    """Hay otra operación de resúmenes en curso; no se inició una nueva."""
+
+
+@dataclass(frozen=True)
+class _BloqueoResumenes:
+    operacion: str
+    fase: str
+    confirmacion: EstadoConfirmacion
+    rollback: EstadoRollback
+    recursos: EstadoRecursos
+    motivo: str
+
+
+_ejecucion_resumenes_lock = threading.Lock()
+_bloqueo_resumenes_lock = threading.Lock()
+_bloqueo_resumenes = None
+_SIN_COMMIT = object()
+
+
+def _obtener_bloqueo_resumenes():
+    with _bloqueo_resumenes_lock:
+        return _bloqueo_resumenes
+
+
+def _establecer_bloqueo_resumenes(
+    operacion, fase, confirmacion, rollback, recursos, motivo,
+):
+    """Conserva el primer motivo definitivo; ninguna operación posterior lo reemplaza."""
+    global _bloqueo_resumenes
+    with _bloqueo_resumenes_lock:
+        if _bloqueo_resumenes is None:
+            _bloqueo_resumenes = _BloqueoResumenes(
+                operacion, fase, confirmacion, rollback, recursos, motivo
+            )
+        return _bloqueo_resumenes
+
+
+def _anotar_ids(excepcion, confirmados, candidatos):
+    try:
+        excepcion.resumen_ids_confirmados = tuple(confirmados)
+        excepcion.resumen_ids_candidatos = tuple(candidatos)
+    except Exception:
+        pass
+    return excepcion
+
+
+def _ejecutar_operacion_resumenes(operacion, trabajo, entregar):
+    """Ejecuta una operación comercial con reserva común no bloqueante.
+
+    `trabajo(cursor, candidatos, contexto)` escribe sin confirmar y devuelve
+    `_SIN_COMMIT` si no hay nada que confirmar. `entregar(ids)` lee el resultado
+    únicamente después del commit y con los recursos ya liberados.
+    """
+    if not _ejecucion_resumenes_lock.acquire(blocking=False):
+        raise ResumenConcurrenteError(
+            "Existe otra operación de resúmenes en curso; la nueva solicitud no se ejecutó."
+        )
+    estado = _EstadoEjecucion()
+    try:
+        bloqueo = _obtener_bloqueo_resumenes()
+        if bloqueo is not None:
+            raise ResumenesBloqueadosError(operacion, bloqueo)
+        return _ejecutar_reservado(operacion, trabajo, entregar, estado)
+    except BaseException as propagada:
+        _bloquear_por_interrupcion(operacion, estado, propagada)
+        raise
+    finally:
+        _ejecucion_resumenes_lock.release()
+
+
+class _EstadoEjecucion:
+    """Estado mínimo visible desde la protección exterior; no retiene conexiones ni excepciones.
+
+    Limitación: una interrupción asincrónica entre el retorno de `acquire`/`conectar()` y la
+    asignación siguiente, o dentro de la propia protección exterior, no puede controlarse
+    desde Python; no se promete atomicidad frente a interrupciones arbitrarias.
+    """
+
+    __slots__ = (
+        "candidatos", "conexion_abierta", "commit_intentado", "confirmados",
+        "limpieza_terminada", "rollback", "recursos",
+    )
+
+    def __init__(self):
+        self.candidatos = []
+        self.conexion_abierta = False
+        self.commit_intentado = False
+        self.confirmados = None
+        self.limpieza_terminada = False
+        self.rollback = EstadoRollback.NO_REALIZADO
+        self.recursos = EstadoRecursos.NO_APLICA
+
+
+def _bloquear_por_interrupcion(operacion, estado, propagada):
+    """Bloquea ante una propagación que deja la operación sin resolver; no altera la excepción."""
+    if estado.confirmados is not None:
+        confirmacion = EstadoConfirmacion.CONFIRMADA
+        fase, motivo = "interrupcion", "interrupción posterior a la confirmación"
+    elif estado.commit_intentado:
+        confirmacion = EstadoConfirmacion.INCIERTA
+        fase, motivo = "commit", "interrupción durante o después del commit"
+    elif estado.conexion_abierta and not estado.limpieza_terminada:
+        confirmacion = EstadoConfirmacion.INCIERTA
+        fase, motivo = "liberacion", "interrupción antes de verificar la limpieza"
+    else:
+        return
+    _establecer_bloqueo_resumenes(
+        operacion, fase, confirmacion, estado.rollback, estado.recursos, motivo
+    )
+    if not isinstance(propagada, Exception) and not hasattr(
+        propagada, "resumen_ids_confirmados"
+    ):
+        _anotar_ids(propagada, estado.confirmados or (), estado.candidatos)
+
+
+def _ejecutar_reservado(operacion, trabajo, entregar, estado):
+    conn = cursor = None
+    candidatos = estado.candidatos
+    contexto = {}
+    commit_intentado = False
+    error = None
+    producto = _SIN_COMMIT
+    try:
+        conn = conectar()
+        estado.conexion_abierta = True
+        estado.recursos = EstadoRecursos.NO_VERIFICADOS
+        cursor = conn.cursor()
+        producto = trabajo(cursor, candidatos, contexto)
+        if producto is not _SIN_COMMIT:
+            commit_intentado = True
+            estado.commit_intentado = True
+            conn.commit()
+            estado.confirmados = tuple(candidatos)
+    except BaseException as excepcion:
+        error = excepcion
+
+    limpieza = None
+    if conn is not None:
+        limpieza = _limpiar_transaccion_renovacion(conn, cursor, not commit_intentado)
+    rollback = limpieza.rollback if limpieza else EstadoRollback.NO_REALIZADO
+    recursos = limpieza.recursos if limpieza else EstadoRecursos.NO_APLICA
+    interrupcion = limpieza.interrupcion if limpieza else None
+    liberado = limpieza is None or recursos is EstadoRecursos.LIBERADOS
+    estado.rollback = rollback
+    estado.recursos = recursos
+    estado.limpieza_terminada = True
+    parcial = contexto.get("resultado_parcial")
+
+    def bloquear(fase, confirmacion, motivo):
+        _establecer_bloqueo_resumenes(
+            operacion, fase, confirmacion, rollback, recursos, motivo
+        )
+
+    def prioritaria():
+        if interrupcion is not None:
+            return interrupcion
+        if error is not None and not isinstance(error, Exception):
+            return error
+        return None
+
+    def error_tipado(tipo, mensaje, fase, confirmacion, confirmados):
+        return tipo(
+            mensaje,
+            operacion=operacion,
+            fase=fase,
+            confirmacion=confirmacion,
+            rollback=rollback,
+            recursos=recursos,
+            causa_original=error,
+            resumen_ids_confirmados=confirmados,
+            resumen_ids_candidatos=candidatos,
+            resultado_legado=parcial,
+        )
+
+    if not commit_intentado:
+        limpio = liberado and (limpieza is None or rollback is EstadoRollback.CONFIRMADO)
+        if limpio and interrupcion is None:
+            if error is not None:
+                raise error
+            return None
+        if limpio:
+            raise _anotar_ids(interrupcion, (), candidatos)
+        confirmacion = (
+            EstadoConfirmacion.REVERTIDA
+            if rollback is EstadoRollback.CONFIRMADO
+            else EstadoConfirmacion.INCIERTA
+        )
+        bloquear("rollback", confirmacion, "rollback o recursos no verificados")
+        urgente = prioritaria()
+        if urgente is not None:
+            raise _anotar_ids(urgente, (), candidatos)
+        tipo = (
+            ResumenInciertoError
+            if confirmacion is EstadoConfirmacion.INCIERTA
+            else ErrorTransaccionalResumen
+        )
+        raise error_tipado(
+            tipo,
+            "No se pudo verificar la liberación de los recursos de la operación.",
+            "liberacion", confirmacion, (),
+        ) from error
+
+    if error is not None:
+        bloquear("commit", EstadoConfirmacion.INCIERTA, "commit con resultado incierto")
+        if not isinstance(error, Exception):
+            raise _anotar_ids(error, (), candidatos)
+        raise error_tipado(
+            ResumenInciertoError,
+            "No se pudo determinar si la operación quedó confirmada. No la repita.",
+            "commit", EstadoConfirmacion.INCIERTA, (),
+        ) from error
+
+    confirmados = estado.confirmados
+    if not liberado or interrupcion is not None:
+        bloquear(
+            "liberacion", EstadoConfirmacion.CONFIRMADA,
+            "operación confirmada con recursos no verificados o interrumpidos",
+        )
+        if interrupcion is not None:
+            raise _anotar_ids(interrupcion, confirmados, candidatos)
+        raise error_tipado(
+            ResumenConfirmadoRecursosError,
+            "La operación quedó confirmada, pero no se pudo verificar la "
+            "liberación de los recursos.",
+            "liberacion", EstadoConfirmacion.CONFIRMADA, confirmados,
+        )
+
+    try:
+        return entregar(confirmados, contexto)
+    except BaseException as fallo:
+        bloquear(
+            "entrega", EstadoConfirmacion.CONFIRMADA,
+            "operación confirmada cuyo resultado no pudo entregarse",
+        )
+        parcial = contexto.get("resultado_parcial")
+        if not isinstance(fallo, Exception):
+            raise _anotar_ids(fallo, confirmados, candidatos)
+        error = fallo
+        raise error_tipado(
+            ResumenConfirmadoNoEntregadoError,
+            "La operación quedó confirmada, pero no pudo entregarse completamente.",
+            "entrega", EstadoConfirmacion.CONFIRMADA, confirmados,
+        ) from fallo
 
 
 class ResumenService:
@@ -303,9 +606,7 @@ class ResumenService:
         if isinstance(fecha_emision, str):
             fecha_emision = datetime.strptime(fecha_emision, "%Y-%m-%d").date()
 
-        conn = conectar()
-        cur = conn.cursor()
-        try:
+        def trabajo(cur, candidatos, contexto):
             cur.execute("""
                 SELECT
                     id, codigo,
@@ -337,8 +638,7 @@ class ResumenService:
             """, (cliente_id, fecha_emision.isoformat()))
             servicios = cur.fetchall()
             if not servicios:
-                conn.rollback()
-                return None
+                return _SIN_COMMIT
 
             vencimiento = ResumenService.calcular_vencimiento(cliente, fecha_emision)
             cur.execute("SELECT COALESCE(MAX(numero), 0) + 1 FROM resumenes")
@@ -356,6 +656,7 @@ class ResumenService:
                 vencimiento,
                 total,
             )
+            candidatos.append(resumen_id)
 
             for servicio in servicios:
                 cantidad = float(servicio[3] or 0)
@@ -373,27 +674,33 @@ class ResumenService:
                     cantidad, importe, descuento, subtotal,
                     servicio[6], servicio[7],
                 ))
+            return resumen_id
 
-            conn.commit()
-            return ResumenService.obtener(resumen_id)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        def entregar(ids, contexto):
+            resumen = ResumenService.obtener(ids[0])
+            if resumen is None:
+                raise LookupError("El resumen confirmado no pudo leerse.")
+            return resumen
+
+        return _ejecutar_operacion_resumenes(
+            "generar_pendiente_cliente", trabajo, entregar
+        )
 
     @staticmethod
     def eliminar_generacion(resumen_id):
-        conn = conectar()
-        cur = conn.cursor()
-        cur.execute(
-            "UPDATE servicio_renovaciones SET resumen_id=NULL WHERE resumen_id=?",
-            (resumen_id,),
+        def trabajo(cur, candidatos, contexto):
+            candidatos.append(resumen_id)
+            cur.execute(
+                "UPDATE servicio_renovaciones SET resumen_id=NULL WHERE resumen_id=?",
+                (resumen_id,),
+            )
+            cur.execute("DELETE FROM resumen_conceptos WHERE resumen_id=?", (resumen_id,))
+            cur.execute("DELETE FROM resumenes WHERE id=?", (resumen_id,))
+            return resumen_id
+
+        return _ejecutar_operacion_resumenes(
+            "eliminar_generacion", trabajo, lambda ids, contexto: None
         )
-        cur.execute("DELETE FROM resumen_conceptos WHERE resumen_id=?", (resumen_id,))
-        cur.execute("DELETE FROM resumenes WHERE id=?", (resumen_id,))
-        conn.commit()
-        conn.close()
 
     @staticmethod
     def generar_desde_renovaciones(renovacion_ids, fecha=None):
@@ -407,9 +714,7 @@ class ResumenService:
             fecha_emision = datetime.strptime(fecha_emision, "%Y-%m-%d").date()
         marcadores = ",".join("?" for _ in ids)
 
-        conn = conectar()
-        cur = conn.cursor()
-        try:
+        def trabajo(cur, candidatos, contexto):
             cur.execute(f"""
                 SELECT
                     sr.id, sr.servicio_id, sr.cliente_id,
@@ -431,6 +736,7 @@ class ResumenService:
             """, ids)
             filas = cur.fetchall()
             resultado["omitidos"] = len(ids) - len(filas)
+            contexto["resultado_parcial"] = resultado
             grupos = {}
             for fila in filas:
                 grupos.setdefault(fila[2], []).append(fila)
@@ -464,6 +770,7 @@ class ResumenService:
                     total,
                 )
                 resumen_ids.append(resumen_id)
+                candidatos.append(resumen_id)
 
                 for fila in renovaciones:
                     cantidad = float(fila[6] or 0)
@@ -485,16 +792,22 @@ class ResumenService:
                         (resumen_id, fila[0]),
                     )
 
-            conn.commit()
-            resultado["generados"] = [
-                ResumenService.obtener(resumen_id) for resumen_id in resumen_ids
-            ]
+            return resumen_ids
+
+        def entregar(confirmados, contexto):
+            generados = []
+            for resumen_id in confirmados:
+                resumen = ResumenService.obtener(resumen_id)
+                if resumen is None:
+                    raise LookupError("El resumen confirmado no pudo leerse.")
+                generados.append(resumen)
+                # Se conservan los resúmenes ya leídos si falla uno posterior.
+                resultado["generados"] = list(generados)
             return resultado
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+
+        return _ejecutar_operacion_resumenes(
+            "generar_desde_renovaciones", trabajo, entregar
+        )
 
     @staticmethod
     def listar(cliente_id=None):

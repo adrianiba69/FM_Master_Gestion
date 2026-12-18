@@ -4,7 +4,15 @@ from tkinter import TclError, messagebox, ttk
 import customtkinter as ctk
 
 from pdf.resumen_pdf import ResumenPDF
-from services.resumen_service import ResumenService
+from services.resumen_service import (
+    ErrorTransaccionalResumen,
+    ResumenConcurrenteError,
+    ResumenConfirmadoNoEntregadoError,
+    ResumenConfirmadoRecursosError,
+    ResumenInciertoError,
+    ResumenesBloqueadosError,
+    ResumenService,
+)
 from services.servicio_service import (
     ErrorTransaccionalRenovacion,
     EstadoConfirmacion,
@@ -16,6 +24,59 @@ from services.servicio_service import (
     RenovacionesBloqueadasError,
     ServicioService,
 )
+
+_MSG_RES_INCIERTA = (
+    "No se pudo determinar si los resúmenes quedaron confirmados. No repita la "
+    "operación. Se requiere una verificación antes de continuar."
+)
+_MSG_RES_CONFIRMADA_RECURSOS = (
+    "El resumen quedó confirmado, pero no se pudo verificar la liberación de los "
+    "recursos. No lo genere nuevamente. Se requiere una verificación."
+)
+_MSG_RES_NO_ENTREGADA = (
+    "El resumen quedó confirmado, aunque no pudo entregarse completamente. No lo "
+    "genere nuevamente."
+)
+_MSG_RES_BLOQUEADA = (
+    "La generación de resúmenes está inhabilitada hasta que se verifique la "
+    "operación anterior. La nueva solicitud no se ejecutó."
+)
+_MSG_RES_CONCURRENTE = (
+    "Existe otra operación de resúmenes en curso. La nueva solicitud no se ejecutó."
+)
+_MSG_RES_VERIFICACION = (
+    "La operación de resúmenes requiere una verificación. No repita la operación."
+)
+_MSG_RES_YA_RESUELTOS = (
+    "Los resúmenes de las renovaciones de esta sesión ya se generaron o están "
+    "pendientes de verificación. El resultado se conserva y no se ejecutó una "
+    "nueva generación."
+)
+_MSG_RES_COMPENSACION_RECHAZADA = (
+    "La compensación no se ejecutó por una operación de resúmenes en curso. El "
+    "resumen sigue confirmado y no se procesaron más compensaciones."
+)
+
+
+def _mensaje_error_resumenes(error):
+    if isinstance(error, ResumenConcurrenteError):
+        return _MSG_RES_CONCURRENTE
+    if isinstance(error, ResumenesBloqueadosError):
+        return _MSG_RES_BLOQUEADA
+    if isinstance(error, ResumenConfirmadoRecursosError):
+        return _MSG_RES_CONFIRMADA_RECURSOS
+    if isinstance(error, ResumenConfirmadoNoEntregadoError):
+        return _MSG_RES_NO_ENTREGADA
+    if isinstance(error, ResumenInciertoError):
+        return _MSG_RES_INCIERTA
+    return _MSG_RES_VERIFICACION
+
+
+def _avisar_resumenes(frame, mensaje):
+    try:
+        messagebox.showwarning("Resúmenes", mensaje, parent=frame)
+    except Exception:
+        pass
 
 _MSG_INCIERTA = (
     "No se pudo determinar si la renovación quedó confirmada. No repita la "
@@ -374,6 +435,11 @@ class RenovacionesFrame(ctk.CTkFrame):
     def generar_resumenes_renovados(self):
         if getattr(self, "_renovacion_en_curso", False):
             return
+        if getattr(self, "_resumenes_en_curso", False):
+            return
+        if getattr(self, "_resumenes_bloqueados", False):
+            _avisar_resumenes(self, _MSG_RES_BLOQUEADA)
+            return
         if getattr(self, "_renovacion_bloqueada", False):
             messagebox.showwarning(
                 "Resúmenes", _MSG_RESUMENES_BLOQUEADOS, parent=self
@@ -387,26 +453,98 @@ class RenovacionesFrame(ctk.CTkFrame):
             )
             return
 
-        resultado = ResumenService.generar_desde_renovaciones(
-            sorted(self.renovaciones_ids)
-        )
-        generados = 0
-        errores = list(resultado["errores"])
-        for resumen in resultado["generados"]:
-            try:
-                ResumenPDF.generar(resumen.id)
-                generados += 1
-            except Exception as error:
-                ResumenService.eliminar_generacion(resumen.id)
-                errores.append(str(error))
+        resumidas = self.__dict__.setdefault("_renovaciones_resumidas", set())
+        pendientes_ids = set(self.renovaciones_ids) - resumidas
+        if not pendientes_ids:
+            _avisar_resumenes(self, _MSG_RES_YA_RESUELTOS)
+            return
 
-        messagebox.showinfo(
-            "Resultado de resúmenes",
-            f"Generados: {generados}\n"
-            f"Omitidos: {resultado['omitidos']}\n"
-            f"Errores: {len(errores)}",
-            parent=self,
-        )
+        enviados = frozenset(pendientes_ids)
+        self._resumenes_en_curso = True
+        try:
+            try:
+                resultado = ResumenService.generar_desde_renovaciones(sorted(enviados))
+            except ResumenConcurrenteError:
+                _avisar_resumenes(self, _MSG_RES_CONCURRENTE)
+                return
+            except ErrorTransaccionalResumen as error:
+                self._resumenes_bloqueados = True
+                if getattr(error, "resumen_ids_confirmados", ()):
+                    resumidas.update(enviados)
+                    self._resumenes_resultado = {
+                        "confirmados": list(error.resumen_ids_confirmados),
+                        "compensados": [], "inciertos": [], "pendientes": [],
+                    }
+                _avisar_resumenes(self, _mensaje_error_resumenes(error))
+                return
+            except BaseException as interrupcion:
+                self._resumenes_bloqueados = True
+                if getattr(interrupcion, "resumen_ids_confirmados", ()):
+                    resumidas.update(enviados)
+                raise
+
+            # El resultado confirmado se conserva antes de cualquier PDF o presentación.
+            resumidas.update(enviados)
+            estado = {
+                "confirmados": [resumen.id for resumen in resultado["generados"]],
+                "compensados": [], "inciertos": [],
+                "pendientes": [resumen.id for resumen in resultado["generados"]],
+            }
+            self._resumenes_resultado = estado
+
+            generados = 0
+            errores = list(resultado["errores"])
+            for resumen in resultado["generados"]:
+                try:
+                    ResumenPDF.generar(resumen.id)
+                    generados += 1
+                    estado["pendientes"].remove(resumen.id)
+                except Exception as error:
+                    errores.append(str(error))
+                    try:
+                        ResumenService.eliminar_generacion(resumen.id)
+                        estado["pendientes"].remove(resumen.id)
+                        estado["confirmados"].remove(resumen.id)
+                        estado["compensados"].append(resumen.id)
+                    except ResumenConcurrenteError:
+                        # Rechazo sin ejecutar: el resumen sigue confirmado y no se compensa.
+                        errores.append(_MSG_RES_COMPENSACION_RECHAZADA)
+                        break
+                    except ErrorTransaccionalResumen as fallo:
+                        self._resumenes_bloqueados = True
+                        estado["inciertos"].append(resumen.id)
+                        estado["pendientes"].remove(resumen.id)
+                        errores.append(_mensaje_error_resumenes(fallo))
+                        break
+                    except Exception as fallo:
+                        errores.append(str(fallo))
+                    except BaseException:
+                        self._resumenes_bloqueados = True
+                        raise
+                except BaseException:
+                    self._resumenes_bloqueados = True
+                    raise
+
+            if (
+                estado["compensados"]
+                and not estado["pendientes"]
+                and not estado["inciertos"]
+            ):
+                # Política histórica: tras compensar, las renovaciones vuelven a ser elegibles.
+                resumidas.difference_update(enviados)
+
+            try:
+                messagebox.showinfo(
+                    "Resultado de resúmenes",
+                    f"Generados: {generados}\n"
+                    f"Omitidos: {resultado['omitidos']}\n"
+                    f"Errores: {len(errores)}",
+                    parent=self,
+                )
+            except Exception:
+                pass
+        finally:
+            self._resumenes_en_curso = False
 
     @staticmethod
     def formatear_fecha(valor):

@@ -15,7 +15,11 @@ from database import conectar
 from pdf.resumen_pdf import ResumenPDF
 from runtime_paths import CIERRES_DIR
 from services.backup_service import BackupService
-from services.resumen_service import ResumenService
+from services.resumen_service import (
+    ErrorTransaccionalResumen,
+    ResumenConcurrenteError,
+    ResumenService,
+)
 from services.servicio_service import (
     ErrorTransaccionalRenovacion,
     RenovacionConcurrenteError,
@@ -28,6 +32,16 @@ ESTADO_RENOVACION_NORMAL = "normal"
 ESTADO_RENOVACION_NO_COMPLETADA = "no_completada"
 ESTADO_RENOVACION_REQUIERE_VERIFICACION = "requiere_verificacion"
 ESTADO_RENOVACION_RECHAZADA_CONCURRENCIA = "rechazada_concurrencia"
+ESTADO_RESUMENES_NORMAL = "normal"
+ESTADO_RESUMENES_REQUIERE_VERIFICACION = "requiere_verificacion"
+_MSG_RESUMENES_VERIFICACION = (
+    "la generación requiere verificación; no se continuó con más clientes y no "
+    "se repitió ninguna operación."
+)
+_MSG_RESUMENES_PENDIENTES = (
+    "Existe una generación de resúmenes pendiente de verificación; la nueva "
+    "solicitud no se ejecutó."
+)
 
 
 class RenovacionCierreBloqueadaError(RuntimeError):
@@ -38,9 +52,12 @@ class CierreMensualService:
     """Orquesta el cierre mensual sin repetir períodos ya resumidos."""
 
     estado_renovacion = ESTADO_RENOVACION_NORMAL
+    estado_resumenes = ESTADO_RESUMENES_NORMAL
+    _generacion_en_curso = False
     renovaciones_omitidas = 0
 
     def __init__(self, fecha=None):
+        self.resumenes_confirmados_no_entregados = []
         self.fecha = self._fecha(fecha or date.today())
         self.periodo = self.fecha.strftime("%Y-%m")
         self.carpeta = CIERRES_DIR / self.periodo
@@ -100,6 +117,69 @@ class CierreMensualService:
 
     def generar_resumenes(self, cliente_ids):
         resultado = {"generados": 0, "omitidos": 0, "importe_total": 0.0, "errores": []}
+        if self._generacion_en_curso:
+            return self._rechazar_generacion(
+                resultado, ResumenConcurrenteError(
+                    "Ya hay una generación de resúmenes en curso en este cierre."
+                ),
+            )
+        if self.estado_resumenes == ESTADO_RESUMENES_REQUIERE_VERIFICACION:
+            return self._rechazar_generacion(resultado, None)
+        self._generacion_en_curso = True
+        try:
+            return self._generar_resumenes(cliente_ids, resultado)
+        finally:
+            self._generacion_en_curso = False
+
+    def _rechazar_generacion(self, resultado, error):
+        if error is None:
+            resultado["requiere_verificacion"] = True
+            resultado["errores"].append(_MSG_RESUMENES_PENDIENTES)
+            return resultado
+        resultado["rechazada_concurrencia"] = True
+        resultado["error_transaccional"] = error
+        return resultado
+
+    def _detener_por_error_transaccional(self, resultado, error):
+        """Registra el resultado y detiene el procesamiento sin reintentar."""
+        if isinstance(error, ResumenConcurrenteError):
+            resultado["rechazada_concurrencia"] = True
+        else:
+            self.estado_resumenes = ESTADO_RESUMENES_REQUIERE_VERIFICACION
+            resultado["requiere_verificacion"] = True
+        resultado["error_transaccional"] = error
+        confirmados = ()
+        if getattr(error, "operacion", "") != "eliminar_generacion":
+            confirmados = tuple(getattr(error, "resumen_ids_confirmados", ()) or ())
+        pendientes = self.__dict__.setdefault("resumenes_confirmados_no_entregados", [])
+        for resumen_id in confirmados:
+            if resumen_id not in pendientes:
+                pendientes.append(resumen_id)
+            self.errores.append(
+                f"Resumen {resumen_id}: quedó confirmado pero no pudo entregarse "
+                "completamente."
+            )
+        mensaje = f"Resúmenes: {_MSG_RESUMENES_VERIFICACION}"
+        resultado["errores"].append(mensaje)
+        self.errores.append(mensaje)
+        return resultado
+
+    def _detener_compensacion_rechazada(self, resultado, resumen_id):
+        """La compensación no se ejecutó: el resumen confirmado se conserva y no se reintenta."""
+        resultado["compensacion_rechazada"] = True
+        resultado["resumen_id_compensacion_pendiente"] = resumen_id
+        pendientes = self.__dict__.setdefault("resumenes_compensacion_pendiente", [])
+        if resumen_id not in pendientes:
+            pendientes.append(resumen_id)
+        mensaje = (
+            f"Resumen {resumen_id}: la compensación no se ejecutó por una operación "
+            "en curso; el resumen sigue confirmado."
+        )
+        resultado["errores"].append(mensaje)
+        self.errores.append(mensaje)
+        return resultado
+
+    def _generar_resumenes(self, cliente_ids, resultado):
         for cliente_id in dict.fromkeys(int(valor) for valor in cliente_ids):
             resumen = None
             try:
@@ -120,15 +200,32 @@ class CierreMensualService:
                 self.resumenes_generados.append(registro)
                 resultado["generados"] += 1
                 resultado["importe_total"] += registro["total"]
+            except (ErrorTransaccionalResumen, ResumenConcurrenteError) as error:
+                return self._detener_por_error_transaccional(resultado, error)
             except Exception as error:
                 if resumen is not None:
                     try:
                         ResumenService.eliminar_generacion(resumen.id)
+                    except ResumenConcurrenteError:
+                        # Rechazo sin ejecutar: el resumen sigue confirmado y se detiene el proceso.
+                        resultado["errores"].append(f"Cliente {cliente_id}: {error}")
+                        self.errores.append(f"Cliente {cliente_id}: {error}")
+                        return self._detener_compensacion_rechazada(resultado, resumen.id)
+                    except ErrorTransaccionalResumen as fallo:
+                        resultado["errores"].append(f"Cliente {cliente_id}: {error}")
+                        self.errores.append(f"Cliente {cliente_id}: {error}")
+                        return self._detener_por_error_transaccional(resultado, fallo)
                     except Exception as error_limpieza:
                         self.errores.append(f"Limpieza de resumen {resumen.id}: {error_limpieza}")
+                    except BaseException:
+                        self.estado_resumenes = ESTADO_RESUMENES_REQUIERE_VERIFICACION
+                        raise
                 mensaje = f"Cliente {cliente_id}: {error}"
                 resultado["errores"].append(mensaje)
                 self.errores.append(mensaje)
+            except BaseException:
+                self.estado_resumenes = ESTADO_RESUMENES_REQUIERE_VERIFICACION
+                raise
         return resultado
 
     def renovar_servicios(self, renovar):
