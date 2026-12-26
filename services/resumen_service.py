@@ -1,3 +1,4 @@
+import json
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -5,6 +6,7 @@ from pathlib import Path
 
 from database import conectar
 from models.resumen import Resumen, ResumenConcepto
+from services import operaciones_comerciales as _oc
 from services.emisor_service import EmisorService
 from services.servicio_service import (
     EstadoConfirmacion,
@@ -20,10 +22,11 @@ class ErrorTransaccionalResumen(RuntimeError):
     def __init__(
         self, mensaje, *, operacion, fase, confirmacion, rollback, recursos,
         causa_original=None, resumen_ids_confirmados=(),
-        resumen_ids_candidatos=(), resultado_legado=None,
+        resumen_ids_candidatos=(), resultado_legado=None, operacion_id=None,
     ):
         super().__init__(mensaje)
         self.operacion = operacion
+        self.operacion_id = operacion_id
         self.fase = fase
         self.estado_confirmacion = confirmacion
         self.estado_rollback = rollback
@@ -65,6 +68,92 @@ class ResumenesBloqueadosError(ErrorTransaccionalResumen):
 
 class ResumenConcurrenteError(RuntimeError):
     """Hay otra operación de resúmenes en curso; no se inició una nueva."""
+
+
+class PersistenciaNoDisponibleError(RuntimeError):
+    """Se pidió el protocolo persistente y no puede utilizarse; no se escribió nada."""
+
+
+class IntencionRecuperadaError(RuntimeError):
+    """El operacion_id ya existe: una intención recuperada nunca se ejecuta de nuevo."""
+
+    def __init__(self, operacion):
+        super().__init__(
+            f"La operación {operacion.operacion_id} ya existe ({operacion.estado}); no se ejecutó."
+        )
+        self.operacion = operacion
+        self.estado = operacion.estado
+
+
+class OrigenCompensacionError(ValueError):
+    """El origen de una compensación no es una generación confirmada que contenga el resumen."""
+
+
+@dataclass(frozen=True)
+class PersistenciaOperacion:
+    """Solicitud explícita del protocolo persistente (T0/T1) de operaciones comerciales.
+
+    El consumidor genera y conserva ``operacion_id`` antes de invocar el servicio. Sin este
+    objeto las operaciones conservan su ruta histórica. ``origen_operacion_id`` solo se admite en
+    ``eliminar_generacion`` (compensación) y ``contexto`` es el contexto canónico del llamador
+    (por ejemplo, el cierre mensual).
+    """
+
+    operacion_id: str
+    contexto: object = None
+    origen_operacion_id: object = None
+
+    def __post_init__(self):
+        _oc.validar_operacion_id(self.operacion_id)
+        if self.origen_operacion_id is not None:
+            _oc.validar_operacion_id(self.origen_operacion_id)
+        _oc.representacion_canonica(self.contexto)
+
+
+@dataclass(frozen=True)
+class _Protocolo:
+    operacion_id: str
+    tipo: str
+    parametros: dict
+    contexto: object
+    origen_operacion_id: object
+    compensacion: bool
+
+    def validar(self):
+        _oc.validar_tipo(self.tipo)
+        _oc.representacion_canonica(self.parametros)
+        if self.origen_operacion_id is not None and not self.compensacion:
+            raise ValueError("origen_operacion_id solo corresponde a eliminar_generacion.")
+        if self.compensacion and self.origen_operacion_id is None:
+            raise OrigenCompensacionError(
+                "La compensación persistente exige el origen_operacion_id de su generación."
+            )
+
+    @property
+    def identidad(self):
+        return dict(
+            tipo=self.tipo, parametros=self.parametros,
+            origen_operacion_id=self.origen_operacion_id, contexto=self.contexto,
+        )
+
+
+def _protocolo(persistencia, tipo, parametros, compensacion=False):
+    """``parametros`` es un callable: la ruta histórica no construye nada del protocolo."""
+    if persistencia is None:
+        return None
+    if not isinstance(persistencia, PersistenciaOperacion):
+        raise TypeError("persistencia debe ser una PersistenciaOperacion.")
+    return _Protocolo(
+        persistencia.operacion_id, tipo, parametros(), persistencia.contexto,
+        persistencia.origen_operacion_id, compensacion,
+    )
+
+
+def _fecha_efectiva(fecha):
+    fecha_emision = fecha or date.today()
+    if isinstance(fecha_emision, str):
+        fecha_emision = datetime.strptime(fecha_emision, "%Y-%m-%d").date()
+    return fecha_emision
 
 
 @dataclass(frozen=True)
@@ -110,12 +199,15 @@ def _anotar_ids(excepcion, confirmados, candidatos):
     return excepcion
 
 
-def _ejecutar_operacion_resumenes(operacion, trabajo, entregar):
+def _ejecutar_operacion_resumenes(operacion, trabajo, entregar, protocolo=None):
     """Ejecuta una operación comercial con reserva común no bloqueante.
 
     `trabajo(cursor, candidatos, contexto)` escribe sin confirmar y devuelve
     `_SIN_COMMIT` si no hay nada que confirmar. `entregar(ids)` lee el resultado
     únicamente después del commit y con los recursos ya liberados.
+
+    Con `protocolo` (solicitud explícita) se agregan T0 (intención, commit propio) y la
+    confirmación persistente dentro de la transacción comercial T1.
     """
     if not _ejecucion_resumenes_lock.acquire(blocking=False):
         raise ResumenConcurrenteError(
@@ -126,7 +218,9 @@ def _ejecutar_operacion_resumenes(operacion, trabajo, entregar):
         bloqueo = _obtener_bloqueo_resumenes()
         if bloqueo is not None:
             raise ResumenesBloqueadosError(operacion, bloqueo)
-        return _ejecutar_reservado(operacion, trabajo, entregar, estado)
+        if protocolo is not None:
+            protocolo.validar()
+        return _ejecutar_reservado(operacion, trabajo, entregar, estado, protocolo)
     except BaseException as propagada:
         _bloquear_por_interrupcion(operacion, estado, propagada)
         raise
@@ -144,7 +238,7 @@ class _EstadoEjecucion:
 
     __slots__ = (
         "candidatos", "conexion_abierta", "commit_intentado", "confirmados",
-        "limpieza_terminada", "rollback", "recursos",
+        "limpieza_terminada", "rollback", "recursos", "habilitacion",
     )
 
     def __init__(self):
@@ -155,6 +249,7 @@ class _EstadoEjecucion:
         self.limpieza_terminada = False
         self.rollback = EstadoRollback.NO_REALIZADO
         self.recursos = EstadoRecursos.NO_APLICA
+        self.habilitacion = None
 
 
 def _bloquear_por_interrupcion(operacion, estado, propagada):
@@ -179,20 +274,213 @@ def _bloquear_por_interrupcion(operacion, estado, propagada):
         _anotar_ids(propagada, estado.confirmados or (), estado.candidatos)
 
 
-def _ejecutar_reservado(operacion, trabajo, entregar, estado):
+def _tabla_operaciones_existe(conn):
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (_oc.TABLA_OPERACIONES,),
+        )
+        return cursor.fetchone() is not None
+    finally:
+        cursor.close()
+
+
+def _validar_origen_compensacion(conn, protocolo):
+    """La compensación solo se vincula con una generación confirmada que contenga el resumen."""
+    origen = (
+        None if protocolo.origen_operacion_id is None
+        else _oc.consultar_operacion(conn, protocolo.origen_operacion_id)
+    )
+    resumen_id = protocolo.parametros["resumen_id"]
+    if (
+        origen is None
+        or not origen.confirmada
+        or origen.tipo not in (_oc.TIPO_RESUMEN_PENDIENTE, _oc.TIPO_RESUMEN_RENOVACIONES)
+        or resumen_id not in origen.confirmados
+    ):
+        raise OrigenCompensacionError(
+            "El origen no es una generación confirmada que contenga el resumen a compensar."
+        )
+    return origen
+
+
+def _validar_compensacion_t1(conn, protocolo):
+    """Verificación dentro de T1, antes de toda escritura comercial.
+
+    Repite la validación del origen, descarta compensaciones previas o pendientes del mismo
+    resumen y contrasta el resumen actual con la evidencia persistida de su generación.
+    """
+    origen = _validar_origen_compensacion(conn, protocolo)
+    resumen_id = protocolo.parametros["resumen_id"]
+    # _listar es de solo lectura; el módulo común no ofrece un listado público de confirmadas.
+    for previa in _oc._listar(
+        conn, "estado IN ('INTENCION', 'CONFIRMADA')", _oc.TIPO_RESUMEN_COMPENSACION
+    ):
+        if previa.operacion_id == protocolo.operacion_id:
+            continue
+        if json.loads(previa.parametros_json).get("resumen_id") != resumen_id:
+            continue
+        if previa.estado == _oc.ESTADO_INTENCION:
+            raise OrigenCompensacionError(
+                "Existe una compensación pendiente del mismo resumen; no se inicia otra."
+            )
+        if previa.origen_operacion_id == origen.operacion_id:
+            raise OrigenCompensacionError(
+                "El resumen ya fue compensado para este origen."
+            )
+    evidencia = next(
+        (r for r in (origen.resultado or {}).get("resumenes", ()) if r.get("id") == resumen_id),
+        None,
+    )
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT numero, cliente_id, fecha, total FROM resumenes WHERE id=?", (resumen_id,)
+        )
+        actual = cursor.fetchone()
+    finally:
+        cursor.close()
+    if evidencia is None:
+        raise OrigenCompensacionError("El origen no conserva la evidencia del resumen.")
+    if actual is None:
+        raise OrigenCompensacionError("El resumen a compensar no existe.")
+    fecha = evidencia.get("fecha_emision") or json.loads(origen.parametros_json).get("fecha_emision")
+    esperado = (evidencia.get("numero"), evidencia.get("cliente_id"), fecha, evidencia.get("total"))
+    if tuple(actual) != esperado:
+        raise OrigenCompensacionError(
+            "El resumen actual contradice la evidencia persistida de su generación."
+        )
+
+
+def _registrar_intencion_t0(conn, protocolo):
+    if not _tabla_operaciones_existe(conn):
+        raise PersistenciaNoDisponibleError(
+            "El protocolo persistente fue solicitado, pero la tabla de operaciones comerciales "
+            "no existe; no se realizó ninguna escritura."
+        )
+    if protocolo.compensacion:
+        _validar_origen_compensacion(conn, protocolo)
+    intencion = _oc.registrar_intencion(
+        conn, operacion_id=protocolo.operacion_id, **protocolo.identidad
+    )
+    if not intencion.creada:
+        raise IntencionRecuperadaError(intencion.operacion)
+    return intencion
+
+
+@dataclass(frozen=True)
+class _ResultadoReversion:
+    """Registro persistente de REVERTIDA, separado del rollback comercial ya verificado.
+
+    ``registrada``: el commit del registro terminó sin excepción (B). ``incierta``: el commit
+    lanzó una excepción, de modo que la fila puede estar en INTENCION o en REVERTIDA (C).
+    ``recursos``: estado de la conexión propia del registro (D si no están liberados).
+    ``error``: excepción que impidió un registro limpio, si la hubo.
+    """
+
+    intentado: bool
+    commit_lanzo: bool
+    error: object
+    recursos: EstadoRecursos
+
+    @property
+    def registrada(self):
+        return self.intentado and not self.commit_lanzo
+
+    @property
+    def incierta(self):
+        return self.commit_lanzo
+
+    @property
+    def limpia(self):
+        return self.registrada and self.error is None
+
+
+def _registrar_reversion(protocolo, habilitacion):
+    """Registra REVERTIDA (conexión y commit propios, sin reintentos) tras un rollback verificado.
+
+    Si el commit lanza una excepción no se ejecuta rollback ni se repite: el estado de la fila
+    queda incierto. El cierre defectuoso tras un commit sin excepción deja la reversión
+    registrada, con recursos no verificados.
+    """
+    conn = None
+    intentado = False
+    fallo = None
+    commit_lanzo = False
+    try:
+        conn = conectar()
+        _oc.registrar_rollback_verificado(
+            conn, protocolo.operacion_id, habilitacion=habilitacion, **protocolo.identidad
+        )
+        intentado = True
+        try:
+            conn.commit()
+        except BaseException:
+            commit_lanzo = True
+            raise
+    except BaseException as excepcion:
+        fallo = excepcion
+    recursos = EstadoRecursos.NO_APLICA
+    if conn is not None:
+        limpieza = _limpiar_transaccion_renovacion(conn, None, not intentado)
+        recursos = limpieza.recursos
+        if fallo is None and limpieza.interrupcion is not None:
+            fallo = limpieza.interrupcion
+        elif fallo is None and recursos is not EstadoRecursos.LIBERADOS:
+            fallo = RuntimeError("Recursos de la reversión no verificados.")
+    return _ResultadoReversion(intentado, commit_lanzo, fallo, recursos)
+
+
+def _ejecutar_reservado(operacion, trabajo, entregar, estado, protocolo=None):
+    try:
+        return _ejecutar_reservado_interno(operacion, trabajo, entregar, estado, protocolo)
+    finally:
+        if estado.habilitacion is not None:
+            _oc.invalidar_habilitacion(estado.habilitacion)
+
+
+def _ejecutar_reservado_interno(operacion, trabajo, entregar, estado, protocolo):
     conn = cursor = None
     candidatos = estado.candidatos
     contexto = {}
     commit_intentado = False
+    fase_commit = "commit"
+    t0_confirmada = False
+    t1_iniciada = False
     error = None
     producto = _SIN_COMMIT
     try:
         conn = conectar()
         estado.conexion_abierta = True
         estado.recursos = EstadoRecursos.NO_VERIFICADOS
+        if protocolo is not None:
+            intencion = _registrar_intencion_t0(conn, protocolo)
+            estado.habilitacion = intencion.habilitacion
+            commit_intentado = estado.commit_intentado = True
+            fase_commit = "intencion"
+            conn.commit()
+            commit_intentado = estado.commit_intentado = False
+            fase_commit = "commit"
+            t0_confirmada = True
         cursor = conn.cursor()
+        if protocolo is not None:
+            # T1 comienza aquí: elegibilidad, selección, numeración y escrituras ocurren con la
+            # transacción ya activa. No sustituye la exclusión global entre servicios y procesos.
+            cursor.execute("BEGIN IMMEDIATE")
+            t1_iniciada = True
+            _oc.verificar_elegibilidad_ejecucion(conn, intencion, **protocolo.identidad)
+            if protocolo.compensacion:
+                _validar_compensacion_t1(conn, protocolo)
         producto = trabajo(cursor, candidatos, contexto)
-        if producto is not _SIN_COMMIT:
+        if protocolo is not None:
+            resultado = {"operacion": operacion, "vacio": not candidatos}
+            resultado.update(contexto.get("resultado_persistente") or {})
+            _oc.confirmar_operacion(
+                conn, protocolo.operacion_id, habilitacion=intencion.habilitacion,
+                resultado=resultado, confirmados=list(candidatos), **protocolo.identidad,
+            )
+        if producto is not _SIN_COMMIT or protocolo is not None:
             commit_intentado = True
             estado.commit_intentado = True
             conn.commit()
@@ -236,10 +524,65 @@ def _ejecutar_reservado(operacion, trabajo, entregar, estado):
             resumen_ids_confirmados=confirmados,
             resumen_ids_candidatos=candidatos,
             resultado_legado=parcial,
+            operacion_id=None if protocolo is None else protocolo.operacion_id,
         )
 
     if not commit_intentado:
         limpio = liberado and (limpieza is None or rollback is EstadoRollback.CONFIRMADO)
+        if protocolo is not None and t0_confirmada:
+            # La intención quedó confirmada sin escritura comercial: solo un rollback verificado
+            # permite registrarla como REVERTIDA; en cualquier otro caso queda pendiente y bloquea.
+            if limpio and not t1_iniciada:
+                # T1 no llegó a comenzar: no hubo transacción comercial que revertir, de modo que
+                # no se presenta como rollback comercial verificado ni se registra REVERTIDA.
+                bloquear(
+                    "inicio_t1", EstadoConfirmacion.NO_INICIADA,
+                    "intención confirmada; la transacción comercial T1 no pudo iniciarse",
+                )
+                if interrupcion is not None:
+                    raise _anotar_ids(interrupcion, (), candidatos)
+                if not isinstance(error, Exception):
+                    raise _anotar_ids(error, (), candidatos)
+                raise error_tipado(
+                    ErrorTransaccionalResumen,
+                    "La transacción comercial no pudo iniciarse; la intención quedó pendiente.",
+                    "inicio_t1", EstadoConfirmacion.NO_INICIADA, (),
+                ) from error
+            if limpio and interrupcion is None and isinstance(error, Exception):
+                reversion = _registrar_reversion(protocolo, estado.habilitacion)
+                if reversion.limpia:
+                    raise error
+                fallo = reversion.error
+                if reversion.registrada:
+                    fase, motivo = (
+                        "reversion_recursos",
+                        "reversión registrada; recursos de su conexión no verificados",
+                    )
+                elif reversion.incierta:
+                    fase, motivo = (
+                        "reversion_incierta",
+                        "rollback comercial verificado; el commit del registro de reversión "
+                        "tuvo un resultado incierto",
+                    )
+                else:
+                    fase, motivo = (
+                        "intencion",
+                        "rollback comercial verificado; la reversión persistente no quedó registrada",
+                    )
+                bloquear(fase, EstadoConfirmacion.REVERTIDA, motivo)
+                if not isinstance(fallo, Exception):
+                    raise _anotar_ids(fallo, (), candidatos)
+                raise error_tipado(
+                    ErrorTransaccionalResumen,
+                    "El rollback comercial se verificó, pero el registro de la reversión "
+                    "no quedó resuelto; la intención permanece bloqueada.",
+                    fase, EstadoConfirmacion.REVERTIDA, (),
+                ) from fallo
+            if limpio:
+                bloquear(
+                    "intencion", EstadoConfirmacion.REVERTIDA,
+                    "intención pendiente tras una interrupción",
+                )
         if limpio and interrupcion is None:
             if error is not None:
                 raise error
@@ -267,13 +610,13 @@ def _ejecutar_reservado(operacion, trabajo, entregar, estado):
         ) from error
 
     if error is not None:
-        bloquear("commit", EstadoConfirmacion.INCIERTA, "commit con resultado incierto")
+        bloquear(fase_commit, EstadoConfirmacion.INCIERTA, "commit con resultado incierto")
         if not isinstance(error, Exception):
             raise _anotar_ids(error, (), candidatos)
         raise error_tipado(
             ResumenInciertoError,
             "No se pudo determinar si la operación quedó confirmada. No la repita.",
-            "commit", EstadoConfirmacion.INCIERTA, (),
+            fase_commit, EstadoConfirmacion.INCIERTA, (),
         ) from error
 
     confirmados = estado.confirmados
@@ -601,11 +944,12 @@ class ResumenService:
         return len(ResumenService.listar_pendientes(fecha_referencia))
 
     @staticmethod
-    def generar_pendiente_cliente(cliente_id, fecha=None):
-        fecha_emision = fecha or date.today()
-        if isinstance(fecha_emision, str):
-            fecha_emision = datetime.strptime(fecha_emision, "%Y-%m-%d").date()
-
+    def generar_pendiente_cliente(cliente_id, fecha=None, *, persistencia=None):
+        fecha_emision = _fecha_efectiva(fecha)
+        protocolo = _protocolo(
+            persistencia, _oc.TIPO_RESUMEN_PENDIENTE,
+            lambda: {"cliente_id": cliente_id, "fecha_emision": fecha_emision.isoformat()},
+        )
         def trabajo(cur, candidatos, contexto):
             cur.execute("""
                 SELECT
@@ -657,6 +1001,12 @@ class ResumenService:
                 total,
             )
             candidatos.append(resumen_id)
+            contexto["resultado_persistente"] = {
+                "resumenes": [{
+                    "id": resumen_id, "numero": numero, "cliente_id": cliente_id,
+                    "total": total, "fecha_emision": fecha_emision.isoformat(),
+                }],
+            }
 
             for servicio in servicios:
                 cantidad = float(servicio[3] or 0)
@@ -677,44 +1027,69 @@ class ResumenService:
             return resumen_id
 
         def entregar(ids, contexto):
+            if not ids:
+                return None
             resumen = ResumenService.obtener(ids[0])
             if resumen is None:
                 raise LookupError("El resumen confirmado no pudo leerse.")
             return resumen
 
         return _ejecutar_operacion_resumenes(
-            "generar_pendiente_cliente", trabajo, entregar
+            "generar_pendiente_cliente", trabajo, entregar, protocolo
         )
 
     @staticmethod
-    def eliminar_generacion(resumen_id):
+    def eliminar_generacion(resumen_id, *, persistencia=None):
+        protocolo = _protocolo(
+            persistencia, _oc.TIPO_RESUMEN_COMPENSACION, lambda: {"resumen_id": resumen_id},
+            compensacion=True,
+        )
+
         def trabajo(cur, candidatos, contexto):
             candidatos.append(resumen_id)
             cur.execute(
                 "UPDATE servicio_renovaciones SET resumen_id=NULL WHERE resumen_id=?",
                 (resumen_id,),
             )
+            desvinculadas = cur.rowcount
             cur.execute("DELETE FROM resumen_conceptos WHERE resumen_id=?", (resumen_id,))
+            conceptos = cur.rowcount
             cur.execute("DELETE FROM resumenes WHERE id=?", (resumen_id,))
+            if protocolo is not None and cur.rowcount != 1:
+                raise OrigenCompensacionError(
+                    "La eliminación no afectó exactamente al resumen esperado; no se confirma."
+                )
+            contexto["resultado_persistente"] = {
+                "resumen_eliminado": resumen_id,
+                "resumenes_eliminados": cur.rowcount,
+                "conceptos_eliminados": conceptos,
+                "renovaciones_desvinculadas": desvinculadas,
+                "origen_operacion_id": None if protocolo is None else protocolo.origen_operacion_id,
+            }
             return resumen_id
 
         return _ejecutar_operacion_resumenes(
-            "eliminar_generacion", trabajo, lambda ids, contexto: None
+            "eliminar_generacion", trabajo, lambda ids, contexto: None, protocolo
         )
 
     @staticmethod
-    def generar_desde_renovaciones(renovacion_ids, fecha=None):
+    def generar_desde_renovaciones(renovacion_ids, fecha=None, *, persistencia=None):
         ids = list(dict.fromkeys(int(valor) for valor in renovacion_ids))
         resultado = {"generados": [], "omitidos": 0, "errores": []}
-        if not ids:
+        if not ids and persistencia is None:
             return resultado
 
-        fecha_emision = fecha or date.today()
-        if isinstance(fecha_emision, str):
-            fecha_emision = datetime.strptime(fecha_emision, "%Y-%m-%d").date()
+        fecha_emision = _fecha_efectiva(fecha)
+        protocolo = _protocolo(
+            persistencia, _oc.TIPO_RESUMEN_RENOVACIONES,
+            lambda: {"renovacion_ids": ids, "fecha_emision": fecha_emision.isoformat()},
+        )
         marcadores = ",".join("?" for _ in ids)
 
         def trabajo(cur, candidatos, contexto):
+            if not ids:
+                contexto["resultado_persistente"] = {"resumenes": [], "omitidos": 0}
+                return []
             cur.execute(f"""
                 SELECT
                     sr.id, sr.servicio_id, sr.cliente_id,
@@ -742,6 +1117,10 @@ class ResumenService:
                 grupos.setdefault(fila[2], []).append(fila)
 
             resumen_ids = []
+            resumenes_persistentes = []
+            contexto["resultado_persistente"] = {
+                "resumenes": resumenes_persistentes, "omitidos": resultado["omitidos"],
+            }
             for cliente_id, renovaciones in grupos.items():
                 cur.execute("SELECT COALESCE(MAX(numero), 0) + 1 FROM resumenes")
                 numero = cur.fetchone()[0]
@@ -771,6 +1150,13 @@ class ResumenService:
                 )
                 resumen_ids.append(resumen_id)
                 candidatos.append(resumen_id)
+                resumenes_persistentes.append({
+                    "id": resumen_id, "numero": numero, "cliente_id": cliente_id,
+                    "total": total, "renovacion_ids": [fila[0] for fila in renovaciones],
+                })
+                contexto["resultado_persistente"] = {
+                    "resumenes": resumenes_persistentes, "omitidos": resultado["omitidos"],
+                }
 
                 for fila in renovaciones:
                     cantidad = float(fila[6] or 0)
@@ -806,7 +1192,7 @@ class ResumenService:
             return resultado
 
         return _ejecutar_operacion_resumenes(
-            "generar_desde_renovaciones", trabajo, entregar
+            "generar_desde_renovaciones", trabajo, entregar, protocolo
         )
 
     @staticmethod
