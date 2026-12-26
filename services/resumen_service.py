@@ -8,6 +8,12 @@ from database import conectar
 from models.resumen import Resumen, ResumenConcepto
 from services import operaciones_comerciales as _oc
 from services.emisor_service import EmisorService
+from services.operaciones_comerciales import (
+    IntencionRecuperadaError,
+    OrigenCompensacionError,
+    PersistenciaNoDisponibleError,
+    PersistenciaOperacion,
+)
 from services.servicio_service import (
     EstadoConfirmacion,
     EstadoRecursos,
@@ -68,46 +74,6 @@ class ResumenesBloqueadosError(ErrorTransaccionalResumen):
 
 class ResumenConcurrenteError(RuntimeError):
     """Hay otra operación de resúmenes en curso; no se inició una nueva."""
-
-
-class PersistenciaNoDisponibleError(RuntimeError):
-    """Se pidió el protocolo persistente y no puede utilizarse; no se escribió nada."""
-
-
-class IntencionRecuperadaError(RuntimeError):
-    """El operacion_id ya existe: una intención recuperada nunca se ejecuta de nuevo."""
-
-    def __init__(self, operacion):
-        super().__init__(
-            f"La operación {operacion.operacion_id} ya existe ({operacion.estado}); no se ejecutó."
-        )
-        self.operacion = operacion
-        self.estado = operacion.estado
-
-
-class OrigenCompensacionError(ValueError):
-    """El origen de una compensación no es una generación confirmada que contenga el resumen."""
-
-
-@dataclass(frozen=True)
-class PersistenciaOperacion:
-    """Solicitud explícita del protocolo persistente (T0/T1) de operaciones comerciales.
-
-    El consumidor genera y conserva ``operacion_id`` antes de invocar el servicio. Sin este
-    objeto las operaciones conservan su ruta histórica. ``origen_operacion_id`` solo se admite en
-    ``eliminar_generacion`` (compensación) y ``contexto`` es el contexto canónico del llamador
-    (por ejemplo, el cierre mensual).
-    """
-
-    operacion_id: str
-    contexto: object = None
-    origen_operacion_id: object = None
-
-    def __post_init__(self):
-        _oc.validar_operacion_id(self.operacion_id)
-        if self.origen_operacion_id is not None:
-            _oc.validar_operacion_id(self.origen_operacion_id)
-        _oc.representacion_canonica(self.contexto)
 
 
 @dataclass(frozen=True)
@@ -313,9 +279,9 @@ def _validar_compensacion_t1(conn, protocolo):
     """
     origen = _validar_origen_compensacion(conn, protocolo)
     resumen_id = protocolo.parametros["resumen_id"]
-    # _listar es de solo lectura; el módulo común no ofrece un listado público de confirmadas.
-    for previa in _oc._listar(
-        conn, "estado IN ('INTENCION', 'CONFIRMADA')", _oc.TIPO_RESUMEN_COMPENSACION
+    for previa in _oc.listar_operaciones_por_estado(
+        conn, estados=(_oc.ESTADO_INTENCION, _oc.ESTADO_CONFIRMADA),
+        tipo=_oc.TIPO_RESUMEN_COMPENSACION,
     ):
         if previa.operacion_id == protocolo.operacion_id:
             continue

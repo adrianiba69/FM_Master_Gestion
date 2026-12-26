@@ -9,6 +9,11 @@ from enum import Enum
 
 from database import conectar
 from services import operaciones_comerciales as _oc
+from services.operaciones_comerciales import (
+    IntencionRecuperadaError,
+    PersistenciaNoDisponibleError,
+    PersistenciaOperacion,
+)
 
 
 class ConfirmacionIncierta(RuntimeError):
@@ -543,45 +548,12 @@ def _ejecutar_escritura_servicio(operacion, preparar, extraer=None):
         _ejecucion_escrituras_lock.release()
 
 
-class PersistenciaNoDisponibleError(RuntimeError):
-    """Se pidió el protocolo persistente y no puede utilizarse; no se escribió nada."""
-
-
-class IntencionRecuperadaError(RuntimeError):
-    """El operacion_id ya existe: una intención recuperada nunca se ejecuta de nuevo."""
-
-    def __init__(self, operacion):
-        super().__init__(
-            f"La operación {operacion.operacion_id} ya existe ({operacion.estado}); no se ejecutó."
-        )
-        self.operacion = operacion
-        self.estado = operacion.estado
-
-
 class ServicioInexistenteError(ValueError):
     """La ruta persistente no presenta como efectiva una operación sobre un servicio inexistente."""
 
 
 class ServicioRowcountInesperadoError(RuntimeError):
     """La escritura no afectó exactamente al registro esperado."""
-
-
-@dataclass(frozen=True)
-class PersistenciaOperacion:
-    """Solicitud explícita del protocolo persistente (T0/T1) de operaciones comerciales.
-
-    El consumidor genera y conserva ``operacion_id`` antes de invocar el servicio. Sin este objeto
-    las operaciones conservan su ruta histórica. Equivale conceptualmente a la de ResumenService
-    (sin origen de compensación, que no corresponde a servicios); se define aquí para no
-    introducir una dependencia circular entre servicios.
-    """
-
-    operacion_id: str
-    contexto: object = None
-
-    def __post_init__(self):
-        _oc.validar_operacion_id(self.operacion_id)
-        _oc.representacion_canonica(self.contexto)
 
 
 @dataclass(frozen=True)
@@ -606,6 +578,8 @@ class _ProtocoloServicio:
 def _exigir_persistencia(persistencia):
     if not isinstance(persistencia, PersistenciaOperacion):
         raise TypeError("persistencia debe ser una PersistenciaOperacion.")
+    if persistencia.origen_operacion_id is not None:
+        raise ValueError("origen_operacion_id solo corresponde a eliminar_generacion.")
     return persistencia
 
 

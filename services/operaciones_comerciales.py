@@ -220,6 +220,25 @@ class RecuperacionNoHabilitadaError(OperacionesComercialesError):
     """La recuperación y verificación posterior de operaciones no está habilitada en esta etapa."""
 
 
+class PersistenciaNoDisponibleError(RuntimeError):
+    """Se pidió el protocolo persistente y no puede utilizarse; no se escribió nada."""
+
+
+class IntencionRecuperadaError(RuntimeError):
+    """El operacion_id ya existe: una intención recuperada nunca se ejecuta de nuevo."""
+
+    def __init__(self, operacion):
+        super().__init__(
+            f"La operación {operacion.operacion_id} ya existe ({operacion.estado}); no se ejecutó."
+        )
+        self.operacion = operacion
+        self.estado = operacion.estado
+
+
+class OrigenCompensacionError(ValueError):
+    """El origen de una compensación no es una generación confirmada que contenga el resumen."""
+
+
 _LLAVE_INTERNA = object()
 
 
@@ -815,3 +834,44 @@ def listar_pendientes_verificacion(conexion, *, tipo=None):
 def listar_pendientes_entrega(conexion, *, tipo=None):
     """H. Operaciones confirmadas cuyo resultado no fue entregado. Solo lectura."""
     return _listar(conexion, "estado = 'CONFIRMADA' AND estado_entrega = 'PENDIENTE'", tipo)
+
+
+def listar_operaciones_por_estado(conexion, *, estados, tipo=None):
+    """Operaciones en alguno de los ``estados`` indicados, con ``tipo`` opcional. Solo lectura.
+
+    Cada fila pasa por la validación centralizada; una fila inválida produce
+    OperacionPersistidaInvalidaError y nunca se omite ni se repara.
+    """
+    if isinstance(estados, str) or not estados:
+        raise ValueError("estados debe ser una colección no vacía de estados válidos.")
+    estados = tuple(estados)
+    if any(e not in ESTADOS_OPERACION for e in estados):
+        raise ValueError("estados contiene un estado de operación no válido.")
+    marcas = ", ".join("?" for _ in estados)
+    sql = f"{_SELECT} WHERE estado IN ({marcas})"
+    parametros = estados
+    if tipo is not None:
+        sql += " AND tipo = ?"
+        parametros += (validar_tipo(tipo),)
+    return tuple(_operacion_desde_fila(f) for f in _leer(conexion, sql + " ORDER BY id", parametros))
+
+
+@dataclass(frozen=True)
+class PersistenciaOperacion:
+    """Solicitud explícita del protocolo persistente (T0/T1) de operaciones comerciales.
+
+    El consumidor genera y conserva ``operacion_id`` antes de invocar el servicio. Sin este
+    objeto las operaciones conservan su ruta histórica. ``origen_operacion_id`` solo se admite en
+    ``eliminar_generacion`` (compensación); cada servicio lo rechaza en el resto de operaciones.
+    ``contexto`` es el contexto canónico del llamador (por ejemplo, el cierre mensual).
+    """
+
+    operacion_id: str
+    contexto: object = None
+    origen_operacion_id: object = None
+
+    def __post_init__(self):
+        validar_operacion_id(self.operacion_id)
+        if self.origen_operacion_id is not None:
+            validar_operacion_id(self.origen_operacion_id)
+        representacion_canonica(self.contexto)
